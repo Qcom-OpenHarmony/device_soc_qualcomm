@@ -1,0 +1,50 @@
+{
+    "name": "@ohos/sm8850_soc",
+    "description": "Qualcomm SM8850 SoC display and GPU hardware adaptation",
+    "version": "3.1",
+    "license": "Apache License 2.0",
+    "publishAs": "code-segment",
+    "segment": {
+        "destPath": "device/soc/qualcomm"
+    },
+    "dirs": {},
+    "scripts": {},
+    "component": {
+        "name": "sm8850_soc",
+        "subsystem": "qualcomm_soc",
+        "syscap": [],
+        "features": [],
+        "adapted_system_type": [
+            "standard"
+        ],
+        "rom": "",
+        "ram": "",
+        "deps": {
+            "components": [
+                "bounds_checking_function",
+                "c_utils",
+                "drivers_interface_display",
+                "graphic_surface",
+                "hdf_core",
+                "hilog",
+                "hitrace",
+                "init",
+                "ipc",
+                "libdmabufheap",
+                "libdrm",
+                "memory_utils"
+            ],
+            "third_party": [
+                "bounds_checking_function",
+                "libdrm"
+            ]
+        },
+        "build": {
+            "sub_component": [
+                "//device/soc/qualcomm/sm8850:sm8850_soc_group"
+            ],
+            "inner_kits": [],
+            "test": []
+        }
+    }
+}
