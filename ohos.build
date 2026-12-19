@@ -1,0 +1,10 @@
+{
+  "parts": {
+    "sm8850_soc": {
+      "module_list": [
+        "//device/soc/qualcomm/sm8850:sm8850_soc_group"
+      ]
+    }
+  },
+  "subsystem": "qualcomm_soc"
+}

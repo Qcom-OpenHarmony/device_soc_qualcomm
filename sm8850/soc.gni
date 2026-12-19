@@ -1,0 +1,2 @@
+# Qualcomm SM8850 (Kaanapali / Canoe) SoC GN definitions
+soc_target_platform = "sm8850"
