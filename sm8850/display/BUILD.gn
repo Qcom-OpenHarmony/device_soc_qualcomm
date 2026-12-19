@@ -88,15 +88,13 @@ ohos_shared_library("libdisplay_buffer_vendor") {
     "-Wno-macro-redefined",
   ]
 
-  deps = [
-    "//third_party/libdrm:libdrm",
-  ]
   external_deps = [
     "c_utils:utils",
     "drivers_interface_display:display_buffer_idl_headers",
     "drivers_interface_display:display_composer_idl_headers",
     "hdf_core:libhdf_utils",
     "hilog:libhilog",
+    "libdrm:libdrm",
     "memory_utils:libdmabufheap",
   ]
   innerapi_tags = [ "passthrough" ]
@@ -173,7 +171,6 @@ ohos_shared_library("display_composer_vendor") {
 
   deps = [
     ":libdisplay_buffer_vdi_impl",
-    "${root_path}/third_party/libdrm:libdrm",
   ]
   cflags_cc = [
     "-Wno-error=unused-function",
@@ -187,6 +184,7 @@ ohos_shared_library("display_composer_vendor") {
     "hilog:libhilog",
     "hitrace:hitrace_meter",
     "init:libbegetutil",
+    "libdrm:libdrm",
   ]
   install_enable = true
   install_images = [ chipset_base_dir ]
