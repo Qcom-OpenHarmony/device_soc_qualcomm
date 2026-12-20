@@ -2,6 +2,7 @@ import("//build/ohos.gni")
 
 group("sm8850_soc_group") {
   deps = [
+    "camera:camera_host_vdi_impl_1.0",
     "display:display_buffer_model",
     "display:display_composer_model",
     "gpu:sm8850_gpu",

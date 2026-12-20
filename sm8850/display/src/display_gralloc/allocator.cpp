@@ -54,11 +54,12 @@ uint32_t Allocator::UpdatePixelInfo(BufferInfo &bufferInfo)
     if (IsYuv(bufferInfo.format_)) {
         bufferInfo.bitsPerPixel_ = 8; // 8 bits per pixel
     } else {
-        switch (bufferInfo.format_) {
+        switch (static_cast<int32_t>(bufferInfo.format_)) {
             case PIXEL_FMT_RGBX_8888:
             case PIXEL_FMT_RGBA_8888:
             case PIXEL_FMT_BGRX_8888:
             case PIXEL_FMT_BGRA_8888:
+            case 34: // PIXEL_FMT_RGBA_1010102
                 bufferInfo.bitsPerPixel_ = 32; // 32 bits per pixel
                 break;
             case PIXEL_FMT_RGB_888:

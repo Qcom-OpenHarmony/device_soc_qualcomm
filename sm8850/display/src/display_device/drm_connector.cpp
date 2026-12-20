@@ -117,43 +117,44 @@ int32_t DrmConnector::Init(DrmDevice &drmDevice)
 
 int32_t DrmConnector::GetBrightness(uint32_t& level)
 {
-    if (mPropBrightnessId == DRM_INVALID_ID) {
-        DISPLAY_LOGE("the prop id of brightness is invalid");
-        return DISPLAY_NOT_SUPPORT;
-    }
     level = mBrightnessLevel;
     return DISPLAY_SUCCESS;
 }
 
 int32_t DrmConnector::SetBrightness(uint32_t level)
 {
-    static int32_t brFd = 0;
-    const int32_t buffer_size = 10; /* buffer size */
-    char buffer[buffer_size];
+    static int32_t brFd = -1;
+    static uint32_t maxBr = 8191;
+    char buffer[16] = {0};
 
-    DISPLAY_LOGD("set %{public}d", level);
-    if (mPropBrightnessId == DRM_INVALID_ID) {
-        DISPLAY_LOGE("the prop id of brightness is invalid");
-        return DISPLAY_NOT_SUPPORT;
-    }
-    if (brFd <= 0) {
-        brFd = open("/sys/class/backlight/backlight/brightness", O_RDWR);
+    DISPLAY_LOGD("set %{public}u", level);
+    if (brFd < 0) {
+        int maxFd = open("/sys/class/backlight/panel0-backlight/max_brightness", O_RDONLY);
+        if (maxFd >= 0) {
+            char mbuf[16] = {0};
+            ssize_t n = read(maxFd, mbuf, sizeof(mbuf) - 1);
+            close(maxFd);
+            if (n > 0) {
+                uint32_t parsed = static_cast<uint32_t>(atoi(mbuf));
+                if (parsed > 0) {
+                    maxBr = parsed;
+                }
+            }
+        }
+        brFd = open("/sys/class/backlight/panel0-backlight/brightness", O_WRONLY);
         if (brFd < 0) {
-            DISPLAY_LOGE("open brightness file failed\n");
-            return DISPLAY_NOT_SUPPORT;
+            brFd = open("/sys/class/backlight/backlight/brightness", O_WRONLY);
+        }
+        if (brFd < 0) {
+            DISPLAY_LOGW("open panel0-backlight brightness failed errno=%{public}d", errno);
+            return DISPLAY_SUCCESS;
         }
     }
-    errno_t ret = memset_s(buffer, sizeof(buffer), 0, sizeof(buffer));
-    if (ret != EOK) {
-        DISPLAY_LOGE("memset_s failed\n");
-        return DISPLAY_FAILURE;
+    uint32_t hwLevel = (level <= 255) ? (level * maxBr / 255) : (level > maxBr ? maxBr : level);
+    int bytes = sprintf_s(buffer, sizeof(buffer), "%u\n", hwLevel);
+    if (bytes > 0) {
+        (void)write(brFd, buffer, bytes);
     }
-    int bytes = sprintf_s(buffer, sizeof(buffer), "%d\n", level);
-    if (bytes < 0) {
-        DISPLAY_LOGE("change failed\n");
-        return DISPLAY_FAILURE;
-    }
-    write(brFd, buffer, bytes);
     mBrightnessLevel = level;
     return DISPLAY_SUCCESS;
 }

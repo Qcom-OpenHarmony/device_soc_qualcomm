@@ -150,8 +150,9 @@ int32_t DrmPlane::Init(DrmDevice &drmDevice)
     mPropCrtcId = prop.propId;
 
     ret = drmDevice.GetPlaneProperty(*this, PROP_ZPOS_ID, prop);
-    DISPLAY_CHK_RETURN((ret != DISPLAY_SUCCESS), DISPLAY_FAILURE, DISPLAY_LOGE("cat not get pane crtc prop id"));
-    mPropZposId = prop.propId;
+    if (ret == DISPLAY_SUCCESS) {
+        mPropZposId = prop.propId;
+    }
 
     ret = drmDevice.GetPlaneProperty(*this, PROP_TYPE, prop);
     DISPLAY_CHK_RETURN((ret != DISPLAY_SUCCESS), DISPLAY_FAILURE, DISPLAY_LOGE("cat not get pane crtc prop id"));
@@ -167,54 +168,34 @@ int32_t DrmPlane::Init(DrmDevice &drmDevice)
     }
 
     ret = drmDevice.GetPlaneProperty(*this, PROP_ROTATION_ID, prop);
-    DISPLAY_CHK_RETURN((ret != DISPLAY_SUCCESS), DISPLAY_FAILURE, DISPLAY_LOGE("can not get plane rotation prop id"));
-    mPropRotationId = prop.propId;
+    if (ret == DISPLAY_SUCCESS) {
+        mPropRotationId = prop.propId;
+    }
 
     ret = drmDevice.GetPlaneProperty(*this, PROP_BLEND_ID, prop);
-    DISPLAY_CHK_RETURN((ret != DISPLAY_SUCCESS), DISPLAY_FAILURE, DISPLAY_LOGE("can not get plane blend mode prop id"));
-    mPropBlendId = prop.propId;
+    if (ret == DISPLAY_SUCCESS) {
+        mPropBlendId = prop.propId;
+    }
 
     ret = drmDevice.GetPlaneProperty(*this, PROP_ALPHA_ID, prop);
-    DISPLAY_CHK_RETURN((ret != DISPLAY_SUCCESS), DISPLAY_FAILURE, DISPLAY_LOGE("can not get plane alpha prop id"));
-    mPropAlphaId = prop.propId;
+    if (ret == DISPLAY_SUCCESS) {
+        mPropAlphaId = prop.propId;
+    }
 
-#if 0
-     /*fixme: will support*/
-    ret = drmDevice.GetPlaneProperty(*this, PROP_PLANE_DEGAMMA_LUT_ID, prop);
-    DISPLAY_CHK_RETURN((ret != DISPLAY_SUCCESS), DISPLAY_FAILURE, DISPLAY_LOGE("can not get plane degamma lut prop id"));
-    mPropDegammaLutId = prop.propId;
-
-    ret = drmDevice.GetPlaneProperty(*this, PROP_PLANE_DEGAMMA_LUT_SIZE_ID, prop);
-    DISPLAY_CHK_RETURN((ret != DISPLAY_SUCCESS), DISPLAY_FAILURE, DISPLAY_LOGE("can not get plane degamma lut size prop id"));
-    mPropDegammaLutSizeId = prop.propId;
-
-    ret = drmDevice.GetPlaneProperty(*this, PROP_PLANE_GAMMA_LUT_ID, prop);
-    DISPLAY_CHK_RETURN((ret != DISPLAY_SUCCESS), DISPLAY_FAILURE, DISPLAY_LOGE("can not get plane gamma lut prop id"));
-    mPropGammaLutId = prop.propId;
-
-    ret = drmDevice.GetPlaneProperty(*this, PROP_PLANE_GAMMA_LUT_SIZE_ID, prop);
-    DISPLAY_CHK_RETURN((ret != DISPLAY_SUCCESS), DISPLAY_FAILURE, DISPLAY_LOGE("can not get plane gamma lut size prop id"));
-    mPropGammaLutSizeId = prop.propId;
-
-    ret = drmDevice.GetPlaneProperty(*this, PROP_PLANE_CTM_ID, prop);
-    DISPLAY_CHK_RETURN((ret != DISPLAY_SUCCESS), DISPLAY_FAILURE, DISPLAY_LOGE("can not get plane ctm prop id"));
-    mPropCtmId = prop.propId;
-
-    ret = drmDevice.GetPlaneProperty(*this, PROP_PLANE_CTM_EXT_ID, prop);
-    DISPLAY_CHK_RETURN((ret != DISPLAY_SUCCESS), DISPLAY_FAILURE, DISPLAY_LOGE("can not get plane ctm ext prop id"));
-    mPropCtmExtId = prop.propId;
-#endif
     ret = drmDevice.GetPlaneProperty(*this, PROP_COLOR_ENCODING_ID, prop);
-    DISPLAY_CHK_RETURN((ret != DISPLAY_SUCCESS), DISPLAY_FAILURE, DISPLAY_LOGE("can not get color encoding prop id"));
-    mPropColorEncodingId = prop.propId;
+    if (ret == DISPLAY_SUCCESS) {
+        mPropColorEncodingId = prop.propId;
+    }
 
     ret = drmDevice.GetPlaneProperty(*this, PROP_COLOR_RANGE_ID, prop);
-    DISPLAY_CHK_RETURN((ret != DISPLAY_SUCCESS), DISPLAY_FAILURE, DISPLAY_LOGE("can not get color range prop id"));
-    mPropColorRangeId = prop.propId;
+    if (ret == DISPLAY_SUCCESS) {
+        mPropColorRangeId = prop.propId;
+    }
 
     ret = drmDevice.GetPlaneProperty(*this, PROP_LAYER_SPLIT_ID, prop);
-    DISPLAY_CHK_RETURN((ret != DISPLAY_SUCCESS), DISPLAY_FAILURE, DISPLAY_LOGE("can not get layer split prop id"));
-    mPropLayerSplitId = prop.propId;
+    if (ret == DISPLAY_SUCCESS) {
+        mPropLayerSplitId = prop.propId;
+    }
 
     return DISPLAY_SUCCESS;
 }

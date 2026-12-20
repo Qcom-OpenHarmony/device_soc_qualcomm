@@ -99,14 +99,19 @@ int32_t DisplayComposerVdiImpl::SetDisplayPowerStatus(uint32_t devId, DispPowerS
 
 int32_t DisplayComposerVdiImpl::GetDisplayBacklight(uint32_t devId, uint32_t& level)
 {
-    DISPLAY_LOGD("is not supported");
-    return HDF_ERR_NOT_SUPPORT;
+    std::lock_guard<std::mutex> lock(mMutex);
+    int32_t ec = HdiSession::GetInstance().CallDisplayFunction(devId, &HdiDisplay::GetDisplayBacklight, &level);
+    if (ec != DISPLAY_SUCCESS) {
+        level = 255;
+    }
+    return HDF_SUCCESS;
 }
 
 int32_t DisplayComposerVdiImpl::SetDisplayBacklight(uint32_t devId, uint32_t level)
 {
-    DISPLAY_LOGD("is not supported");
-    return HDF_ERR_NOT_SUPPORT;
+    std::lock_guard<std::mutex> lock(mMutex);
+    (void)HdiSession::GetInstance().CallDisplayFunction(devId, &HdiDisplay::SetDisplayBacklight, level);
+    return HDF_SUCCESS;
 }
 
 int32_t DisplayComposerVdiImpl::GetDisplayProperty(uint32_t devId, uint32_t id, uint64_t& value)

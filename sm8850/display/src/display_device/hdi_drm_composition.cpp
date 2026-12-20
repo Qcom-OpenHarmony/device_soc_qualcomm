@@ -332,6 +332,17 @@ bool HdiDrmComposition::ValidateLayerForDevice(HdiLayer* layer)
     bool needSplit = dimesionNeedSplit;
     bool needScaler = false;
 
+    /* Qualcomm SM8850 dual-LM display (e.g. 3392x2400 -> hdisp=1696 per LM):
+     * any layer crossing the LM midpoint or wider than half display width must
+     * be split across two DRM planes (left LM + right LM). */
+    if (mDisplayWidth > 2048) {
+        const IRect &dr = layer->GetLayerDisplayRect();
+        int32_t halfW = static_cast<int32_t>(mDisplayWidth / 2);
+        if (dr.w > halfW || (dr.x < halfW && (dr.x + dr.w) > halfW)) {
+            needSplit = true;
+        }
+    }
+
     if (!ScalerValidate(layer, needSplit, needScaler)) {
         if (dimesionNeedSplit || !needSplit) {
             DISPLAY_LOGD("ScalerValidate failed");
@@ -676,62 +687,93 @@ int32_t HdiDrmComposition::ApplyPlane(HdiDrmLayer &layer,
                                       DrmPlane &drmPlane,
                                       drmModeAtomicReqPtr pset)
 {
-    int ret;
     int fenceFd = layer.GetAcquireFenceFd();
-    int propId = drmPlane.GetPropFenceInId();
-
     const IRect& sourceRect = layer.GetLayerCrop();
     const IRect& displayRect = layer.GetLayerDisplayRect();
 
-    DISPLAY_LOGD();
-    if (propId != 0) {
-        DISPLAY_LOGD("set the fence in prop");
-        if (fenceFd >= 0) {
-            ret = drmModeAtomicAddProperty(pset, drmPlane.GetId(), propId, fenceFd);
-            DISPLAY_LOGD("set the IfenceProp plane id %{public}d, propId %{public}d, fenceFd %{public}d",
-                drmPlane.GetId(), propId, fenceFd);
-            DISPLAY_CHK_RETURN((ret < 0), DISPLAY_FAILURE, DISPLAY_LOGE("set IN_FENCE_FD failed"));
-        }
-    }
-
-    ret = SetTransformProperty(drmPlane, pset, layer.GetTransFormType());
-    DISPLAY_CHK_RETURN((ret < 0), DISPLAY_FAILURE, DISPLAY_LOGE("set rotaion failed errno : %{public}d", errno));
-
-    ret = SetAlphaProperty(drmPlane, pset, layer.GetAlpha());
-    DISPLAY_CHK_RETURN((ret < 0), DISPLAY_FAILURE, DISPLAY_LOGE("set alpha failed errno : %{public}d", errno));
-
-    ret = SetPixelBlendModeProperty(drmPlane, pset, layer.GetLayerBlenType());
-    DISPLAY_CHK_RETURN((ret < 0), DISPLAY_FAILURE, DISPLAY_LOGE("set PixelBlendMode failed errno : %{public}d", errno));
-
-    ret = SetCrtcProperty(drmPlane, pset, displayRect.x, displayRect.y, displayRect.w, displayRect.h);
-    DISPLAY_CHK_RETURN((ret < 0), DISPLAY_FAILURE, DISPLAY_LOGE("set Crtc failed errno : %{public}d", errno));
-
-    ret = SetSrcProperty(drmPlane, pset, sourceRect.x, sourceRect.y, sourceRect.w, sourceRect.h);
-    DISPLAY_CHK_RETURN((ret < 0), DISPLAY_FAILURE, DISPLAY_LOGE("set Src failed errno : %{public}d", errno));
-
-    ret = drmModeAtomicAddProperty(pset, drmPlane.GetId(), drmPlane.GetPropZposId(), drmPlane.GetZorder());
-    DISPLAY_LOGD("set the fb planeid %{public}d, GetPropZposId %{public}d, zpos %{public}d",
-        drmPlane.GetId(), drmPlane.GetPropZposId(), drmPlane.GetZorder());
-    DISPLAY_CHK_RETURN((ret < 0), DISPLAY_FAILURE, DISPLAY_LOGE("set the zpos failed errno : %{public}d", errno));
-
-    ret = drmModeAtomicAddProperty(pset, drmPlane.GetId(), drmPlane.GetPropLayerSplitId(), drmPlane.GetSplitState());
-    DISPLAY_CHK_RETURN((ret < 0), DISPLAY_FAILURE, DISPLAY_LOGE("set Src failed errno : %{public}d", errno));
-
-    // set fb id
+    // Get fb id once for both halves
     DrmGemBuffer *gemBuffer = layer.GetGemBuffer(mDrmDevice->GetDrmFd());
     DISPLAY_CHK_RETURN((gemBuffer == nullptr), DISPLAY_FAILURE, DISPLAY_LOGE("current gemBuffer is nullptr"));
     DISPLAY_CHK_RETURN((!gemBuffer->IsValid()), DISPLAY_FAILURE, DISPLAY_LOGE("the DrmGemBuffer is invalid"));
-    ret = drmModeAtomicAddProperty(pset, drmPlane.GetId(), drmPlane.GetPropFbId(), gemBuffer->GetFbId());
-    DISPLAY_LOGD("set the fb planeid %{public}d, propId %{public}d, fbId %{public}d",
-        drmPlane.GetId(), drmPlane.GetPropFbId(), gemBuffer->GetFbId());
-    DISPLAY_CHK_RETURN((ret < 0), DISPLAY_FAILURE, DISPLAY_LOGE("set fb id failed errno : %{public}d", errno));
+    uint32_t fbId = gemBuffer->GetFbId();
 
-    // set crtc id
-    ret = drmModeAtomicAddProperty(pset, drmPlane.GetId(), drmPlane.GetPropCrtcId(), mCrtc->GetId());
-    DISPLAY_LOGD("set the crtc planeId %{public}d, propId %{public}d, crtcId %{public}d",
-        drmPlane.GetId(), drmPlane.GetPropCrtcId(), mCrtc->GetId());
-    DISPLAY_CHK_RETURN((ret < 0), DISPLAY_FAILURE, DISPLAY_LOGE("set crtc id failed errno : %{public}d", errno));
-    return DISPLAY_SUCCESS;
+    auto applyHalf = [&](DrmPlane &plane,
+                         int32_t sx, int32_t sy, int32_t sw, int32_t sh,
+                         int32_t dx, int32_t dy, int32_t dw, int32_t dh,
+                         uint32_t zpos) -> int32_t {
+        int ret;
+        int propId = plane.GetPropFenceInId();
+        if (propId != 0 && fenceFd >= 0) {
+            ret = drmModeAtomicAddProperty(pset, plane.GetId(), propId, fenceFd);
+            DISPLAY_CHK_RETURN((ret < 0), DISPLAY_FAILURE, DISPLAY_LOGE("set IN_FENCE_FD failed"));
+        }
+        if (plane.GetPropRotationId() != 0) {
+            ret = SetTransformProperty(plane, pset, layer.GetTransFormType());
+            if (ret < 0) {
+                DISPLAY_LOGW("set rotation skipped errno : %{public}d", errno);
+            }
+        }
+        if (plane.GetPropAlphaId() != 0) {
+            ret = SetAlphaProperty(plane, pset, layer.GetAlpha());
+            if (ret < 0) {
+                DISPLAY_LOGW("set alpha skipped errno : %{public}d", errno);
+            }
+        }
+        if (plane.GetPropBlendId() != 0) {
+            ret = SetPixelBlendModeProperty(plane, pset, layer.GetLayerBlenType());
+            if (ret < 0) {
+                DISPLAY_LOGW("set PixelBlendMode skipped errno : %{public}d", errno);
+            }
+        }
+        ret = SetCrtcProperty(plane, pset, dx, dy, dw, dh);
+        DISPLAY_CHK_RETURN((ret < 0), DISPLAY_FAILURE, DISPLAY_LOGE("set Crtc failed errno : %{public}d", errno));
+
+        ret = SetSrcProperty(plane, pset, sx, sy, sw, sh);
+        DISPLAY_CHK_RETURN((ret < 0), DISPLAY_FAILURE, DISPLAY_LOGE("set Src failed errno : %{public}d", errno));
+
+        if (plane.GetPropZposId() != 0) {
+            ret = drmModeAtomicAddProperty(pset, plane.GetId(), plane.GetPropZposId(), zpos);
+            DISPLAY_CHK_RETURN((ret < 0), DISPLAY_FAILURE, DISPLAY_LOGE("set zpos failed errno : %{public}d", errno));
+        }
+        if (plane.GetPropLayerSplitId() != 0) {
+            ret = drmModeAtomicAddProperty(pset, plane.GetId(), plane.GetPropLayerSplitId(), plane.GetSplitState());
+            DISPLAY_CHK_RETURN((ret < 0), DISPLAY_FAILURE, DISPLAY_LOGE("set layer_split failed errno : %{public}d", errno));
+        }
+        ret = drmModeAtomicAddProperty(pset, plane.GetId(), plane.GetPropFbId(), fbId);
+        DISPLAY_CHK_RETURN((ret < 0), DISPLAY_FAILURE, DISPLAY_LOGE("set fb id failed errno : %{public}d", errno));
+
+        ret = drmModeAtomicAddProperty(pset, plane.GetId(), plane.GetPropCrtcId(), mCrtc->GetId());
+        DISPLAY_CHK_RETURN((ret < 0), DISPLAY_FAILURE, DISPLAY_LOGE("set crtc id failed errno : %{public}d", errno));
+        return DISPLAY_SUCCESS;
+    };
+
+    if (drmPlane.GetPropLayerSplitId() == 0 && drmPlane.GetSplitState() &&
+        drmPlane.GetSplitPlane() != nullptr && mDisplayWidth > 2048) {
+        int32_t splitX = static_cast<int32_t>(mDisplayWidth / 2);
+        int32_t leftDstW = splitX - displayRect.x;
+        int32_t rightDstW = (displayRect.x + displayRect.w) - splitX;
+        if (leftDstW > 0 && rightDstW > 0) {
+            int32_t leftSrcW = static_cast<int32_t>(
+                (static_cast<int64_t>(sourceRect.w) * leftDstW) / displayRect.w);
+            int32_t rightSrcW = sourceRect.w - leftSrcW;
+            int32_t ret = applyHalf(drmPlane,
+                sourceRect.x, sourceRect.y, leftSrcW, sourceRect.h,
+                displayRect.x, displayRect.y, leftDstW, displayRect.h,
+                drmPlane.GetZorder());
+            if (ret != DISPLAY_SUCCESS) {
+                return ret;
+            }
+            return applyHalf(*drmPlane.GetSplitPlane(),
+                sourceRect.x + leftSrcW, sourceRect.y, rightSrcW, sourceRect.h,
+                splitX, displayRect.y, rightDstW, displayRect.h,
+                drmPlane.GetZorder());
+        }
+    }
+
+    return applyHalf(drmPlane,
+        sourceRect.x, sourceRect.y, sourceRect.w, sourceRect.h,
+        displayRect.x, displayRect.y, displayRect.w, displayRect.h,
+        drmPlane.GetZorder());
 }
 
 int32_t HdiDrmComposition::UpdateMode(std::unique_ptr<DrmModeBlock> &modeBlock)
@@ -790,7 +832,7 @@ int32_t HdiDrmComposition::RemoveUnusePlane(drmModeAtomicReqPtr pset)
             //DISPLAY_LOGD("no used plane %{public}s id %{public}d", drmPlane->GetName().c_str(), drmPlane->GetId());
             ret = drmModeAtomicAddProperty(pset, drmPlane->GetId(), drmPlane->GetPropCrtcId(), 0);
             ret = drmModeAtomicAddProperty(pset, drmPlane->GetId(), drmPlane->GetPropFbId(), 0);
-        } else if (drmPlane->GetSplitState() && drmPlane->GetSplitPlane()) {
+        } else if (drmPlane->GetPropLayerSplitId() != 0 && drmPlane->GetSplitState() && drmPlane->GetSplitPlane()) {
             auto plane = drmPlane->GetSplitPlane();
             ret = drmModeAtomicAddProperty(pset, plane->GetId(), plane->GetPropCrtcId(), 0);
             ret = drmModeAtomicAddProperty(pset, plane->GetId(), plane->GetPropFbId(), 0);
@@ -808,7 +850,7 @@ int32_t HdiDrmComposition::FindPlaneAndApply(drmModeAtomicReqPtr pset)
         HdiDrmLayer *layer = static_cast<HdiDrmLayer *>(hlayer);
         std::shared_ptr<DrmPlane> drmPlane = layerMap.second;
         drmPlane->SetZorder(z++);
-        if (drmPlane->GetSplitState()) {
+        if (drmPlane->GetPropLayerSplitId() != 0 && drmPlane->GetSplitState()) {
             z++;
         }
         DISPLAY_LOGD("MAP Card%{public}d zorder=%{public}d layerZ=%{public}d : %{public}d <-> %{public}d ",
