@@ -438,8 +438,15 @@ int32_t HdiDrmComposition::SetLayers(std::vector<HdiLayer*>& layers, HdiLayer& c
     bool needsRestart = false;
     int restartCount = 0;
 
-    mDisplayWidth = clientLayer.GetLayerDisplayRect().w;
-    mDisplayHeight = clientLayer.GetLayerDisplayRect().h;
+    DrmMode activeMode;
+    if (mConnector->GetModeFromId(mCrtc->GetActiveModeId(), activeMode) == DISPLAY_SUCCESS &&
+        activeMode.GetModeInfoPtr() != nullptr && activeMode.GetModeInfoPtr()->hdisplay > 0) {
+        mDisplayWidth = activeMode.GetModeInfoPtr()->hdisplay;
+        mDisplayHeight = activeMode.GetModeInfoPtr()->vdisplay;
+    } else if (clientLayer.GetLayerDisplayRect().w > 0) {
+        mDisplayWidth = clientLayer.GetLayerDisplayRect().w;
+        mDisplayHeight = clientLayer.GetLayerDisplayRect().h;
+    }
     mClientLayer = &clientLayer;
 
     bool debugFallback = std::atoi(OHOS::system::GetParameter("ohos.debug.gpu_comp", "0").c_str());
