@@ -1,6 +1,6 @@
 import("//build/ohos.gni")
 
-ohos_shared_library("libhdi_sensor_impl") {
+ohos_shared_library("libsm8850_sensor_vdi_impl") {
   include_dirs = [
     "//drivers/peripheral/sensor/interfaces/include",
     "//drivers/peripheral/sensor/interfaces/v1_0",
@@ -26,6 +26,6 @@ ohos_shared_library("libhdi_sensor_impl") {
   ]
 
   install_images = [ chipset_base_dir ]
-  subsystem_name = "qualcomm_products"
-  part_name = "qualcomm_products"
+  subsystem_name = "qualcomm_soc"
+  part_name = "sm8850_soc"
 }

@@ -1,0 +1,63 @@
+import("//build/ohos.gni")
+
+ohos_shared_library("libsm8850_audio_render_adapter") {
+  sources = [ "src/sm8850_audio_render_adapter.c" ]
+
+  defines = [
+    "AUDIO_HDI_SERVICE_MODE",
+    "AUDIO_HDF_LOG",
+  ]
+
+  include_dirs = [
+    "//drivers/peripheral/audio/hdi_service/primary_impl/include",
+    "//drivers/peripheral/audio/supportlibs/interfaces/include",
+    "//drivers/peripheral/audio/hdi_service/vendor_interface/utils",
+  ]
+
+  cflags = [
+    "-Wno-unused-function",
+    "-Wno-unused-parameter",
+  ]
+
+  external_deps = [
+    "bounds_checking_function:libsec_shared",
+    "drivers_interface_audio:libaudio_proxy_6.1",
+    "hdf_core:libhdf_utils",
+    "hilog:libhilog",
+  ]
+
+  install_images = [ chipset_base_dir ]
+  subsystem_name = "qualcomm_soc"
+  part_name = "sm8850_soc"
+}
+
+ohos_shared_library("libsm8850_audio_capture_adapter") {
+  sources = [ "src/sm8850_audio_capture_adapter.c" ]
+
+  defines = [
+    "AUDIO_HDI_SERVICE_MODE",
+    "AUDIO_HDF_LOG",
+  ]
+
+  include_dirs = [
+    "//drivers/peripheral/audio/hdi_service/primary_impl/include",
+    "//drivers/peripheral/audio/supportlibs/interfaces/include",
+    "//drivers/peripheral/audio/hdi_service/vendor_interface/utils",
+  ]
+
+  cflags = [
+    "-Wno-unused-function",
+    "-Wno-unused-parameter",
+  ]
+
+  external_deps = [
+    "bounds_checking_function:libsec_shared",
+    "drivers_interface_audio:libaudio_proxy_6.1",
+    "hdf_core:libhdf_utils",
+    "hilog:libhilog",
+  ]
+
+  install_images = [ chipset_base_dir ]
+  subsystem_name = "qualcomm_soc"
+  part_name = "sm8850_soc"
+}

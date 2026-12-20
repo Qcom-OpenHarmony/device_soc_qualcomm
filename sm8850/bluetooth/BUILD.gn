@@ -1,0 +1,20 @@
+import("//build/ohos.gni")
+
+ohos_shared_library("libbt_vendor") {
+  sources = [ "src/sm8850_bt_vendor.cpp" ]
+
+  cflags_cc = [
+    "-Wno-unused-function",
+    "-Wno-unused-parameter",
+  ]
+
+  external_deps = [
+    "hdf_core:libhdf_utils",
+    "hilog:libhilog",
+  ]
+
+  install_images = [ chipset_base_dir ]
+  innerapi_tags = [ "chipsetsdk" ]
+  subsystem_name = "qualcomm_soc"
+  part_name = "sm8850_soc"
+}

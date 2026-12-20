@@ -2,10 +2,13 @@ import("//build/ohos.gni")
 
 group("sm8850_soc_group") {
   deps = [
+    "audio:libsm8850_audio_capture_adapter",
+    "audio:libsm8850_audio_render_adapter",
+    "bluetooth:libbt_vendor",
     "camera:camera_host_vdi_impl_1.0",
     "display:display_buffer_model",
     "display:display_composer_model",
     "gpu:sm8850_gpu",
-    "sensor:libhdi_sensor_impl",
+    "sensor:libsm8850_sensor_vdi_impl",
   ]
 }
