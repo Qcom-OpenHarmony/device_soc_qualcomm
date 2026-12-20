@@ -156,7 +156,8 @@ int32_t HdiDisplay::GetDisplayReleaseFence(uint32_t *num, uint32_t *layers, int3
             *(layers + i) = layer->GetId();
         }
         if (fences != nullptr) {
-            *(fences + i) = dup(layer->GetReleaseFenceFd());
+            int fd = layer->GetReleaseFenceFd();
+            *(fences + i) = (fd >= 0) ? dup(fd) : -1;
         }
         DISPLAY_LOGD("layer id %{public}d fencefd %{public}d", layer->GetId(), layer->GetReleaseFenceFd());
         i++;
@@ -182,14 +183,18 @@ int32_t HdiDisplay::PrepareDisplayLayers(bool *needFlushFb)
 
     mComposer->Prepare(layers, *mClientLayer);
     // get the change layers
+    bool hasClientLayer = false;
     for (auto &layer : layers) {
         if (layer->GetDeviceSelect() != layer->GetCompositionType()) {
             DISPLAY_LOGD("layer change");
             layer->SetLayerCompositionType(layer->GetDeviceSelect());
         }
+        if (layer->GetDeviceSelect() == COMPOSITION_CLIENT) {
+            hasClientLayer = true;
+        }
         mChangeLayers.push_back(layer);
     }
-    *needFlushFb = true;
+    *needFlushFb = hasClientLayer || layers.empty();
     return DISPLAY_SUCCESS;
 }
 
@@ -197,7 +202,8 @@ int32_t HdiDisplay::Commit(int32_t *fence)
 {
     DISPLAY_LOGD();
     mComposer->Commit(false);
-    *fence = dup(mClientLayer->GetReleaseFenceFd());
+    int fd = mClientLayer->GetReleaseFenceFd();
+    *fence = (fd >= 0) ? dup(fd) : -1;
     DISPLAY_LOGD("the release fence is %{public}d", *fence);
     return DISPLAY_SUCCESS;
 }

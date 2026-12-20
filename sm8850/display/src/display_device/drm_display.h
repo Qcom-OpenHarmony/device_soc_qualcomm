@@ -63,6 +63,8 @@ private:
     std::shared_ptr<DrmDevice> mDrmDevice;
     std::shared_ptr<DrmConnector> mConnector;
     std::shared_ptr<DrmCrtc> mCrtc;
+    DispPowerStatus mPowerStatus = POWER_STATUS_ON;
+    uint32_t mSavedBacklight = 192;
 };
 } // namespace OHOS
 } // namespace HDI

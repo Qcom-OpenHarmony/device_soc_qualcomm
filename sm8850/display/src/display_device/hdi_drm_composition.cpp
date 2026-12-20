@@ -440,6 +440,7 @@ int32_t HdiDrmComposition::SetLayers(std::vector<HdiLayer*>& layers, HdiLayer& c
 
     mDisplayWidth = clientLayer.GetLayerDisplayRect().w;
     mDisplayHeight = clientLayer.GetLayerDisplayRect().h;
+    mClientLayer = &clientLayer;
 
     bool debugFallback = std::atoi(OHOS::system::GetParameter("ohos.debug.gpu_comp", "0").c_str());
 
@@ -866,7 +867,7 @@ int32_t HdiDrmComposition::FindPlaneAndApply(drmModeAtomicReqPtr pset)
 
 int32_t HdiDrmComposition::Apply(bool modeSet)
 {
-    uint64_t crtcOutFence = -1;
+    int32_t crtcOutFence = -1;
     int ret = 0;
     std::unique_ptr<DrmModeBlock> modeBlock;
     int drmFd = mDrmDevice->GetDrmFd();
@@ -881,11 +882,11 @@ int32_t HdiDrmComposition::Apply(bool modeSet)
         DISPLAY_LOGE("drm atomic alloc failed errno %{public}d", errno));
     AtomicReqPtr atomicReqPtr = AtomicReqPtr(pset);
 
-    // set the outFence property
+    // set the outFence property (kernel DRM expects s32 __user *)
     ret = drmModeAtomicAddProperty(atomicReqPtr.Get(), mCrtc->GetId(), mCrtc->GetOutFencePropId(),
-        (uint64_t)&crtcOutFence);
+        reinterpret_cast<uint64_t>(&crtcOutFence));
 
-    DISPLAY_LOGD("Apply Set OutFence crtc id: %{public}d, fencePropId %{public}d crtcOutFence %{public}ld", mCrtc->GetId(),
+    DISPLAY_LOGD("Apply Set OutFence crtc id: %{public}d, fencePropId %{public}d crtcOutFence %{public}d", mCrtc->GetId(),
         mCrtc->GetOutFencePropId(), crtcOutFence);
     DISPLAY_CHK_RETURN((ret < 0), DISPLAY_FAILURE, DISPLAY_LOGE("set the outfence property of crtc failed "));
 
@@ -920,12 +921,27 @@ int32_t HdiDrmComposition::Apply(bool modeSet)
     uint32_t flags = DRM_MODE_ATOMIC_ALLOW_MODESET;
 
     ret = drmModeAtomicCommit(drmFd, atomicReqPtr.Get(), flags, nullptr);
-    DISPLAY_CHK_RETURN((ret != 0), DISPLAY_FAILURE,
-        DISPLAY_LOGE("drmModeAtomicCommit failed %{public}d errno %{public}d", ret, errno));
-    // set the release fence
-    DISPLAY_LOGD("set the release fence %{public}ld",crtcOutFence);
-    for (auto layer : mCompLayers) {
-        layer->SetReleaseFence(static_cast<int>(crtcOutFence));
+    if (ret != 0) {
+        if (crtcOutFence >= 0) {
+            close(crtcOutFence);
+        }
+        DISPLAY_LOGE("drmModeAtomicCommit failed %{public}d errno %{public}d", ret, errno);
+        return DISPLAY_FAILURE;
+    }
+    // Distribute duplicated release/present fence to clientLayer and every active plane layer,
+    // then close the original crtcOutFence so sync_file FDs never leak.
+    DISPLAY_LOGD("set the release fence %{public}d", crtcOutFence);
+    if (mClientLayer != nullptr) {
+        mClientLayer->SetReleaseFence(crtcOutFence >= 0 ? dup(crtcOutFence) : -1);
+    }
+    for (auto &layerMap : mComposerLayerPlaneMap) {
+        HdiLayer *layer = layerMap.first;
+        if (layer != nullptr && layer != mClientLayer) {
+            layer->SetReleaseFence(crtcOutFence >= 0 ? dup(crtcOutFence) : -1);
+        }
+    }
+    if (crtcOutFence >= 0) {
+        close(crtcOutFence);
     }
 
     return DISPLAY_SUCCESS;

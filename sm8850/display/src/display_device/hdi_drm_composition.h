@@ -69,6 +69,7 @@ private:
     std::vector<std::shared_ptr<DrmPlane>> mOverlayPlanes;
     std::vector<std::shared_ptr<DrmPlane>> mPlanes;
     std::multimap<HdiLayer*, std::shared_ptr<DrmPlane>, SortLayersByZ> mComposerLayerPlaneMap;
+    HdiLayer *mClientLayer = nullptr;
     std::vector<HdiLayer*> mBlendLayers;
     int mScalerCount = 0;
     IRect mOverlapRect;

@@ -102,13 +102,27 @@ int32_t DrmDisplay::SetDisplayMode(uint32_t modeId)
 int32_t DrmDisplay::GetDisplayPowerStatus(DispPowerStatus *status)
 {
     DISPLAY_CHK_RETURN((status == nullptr), DISPLAY_NULL_PTR, DISPLAY_LOGE("status is nullptr"));
-    return ConvertToHdiPowerState(mConnector->GetDpmsState(), *status);
+    *status = mPowerStatus;
+    return DISPLAY_SUCCESS;
 }
 
 int32_t DrmDisplay::SetDisplayPowerStatus(DispPowerStatus status)
 {
-    /*Fixme: will support*/
-    DISPLAY_LOGD("SetDisplayPowerStatus power state %{public}u", status);
+    DISPLAY_LOGI("SetDisplayPowerStatus power state %{public}u -> %{public}u", mPowerStatus, status);
+    if (status == mPowerStatus) {
+        return DISPLAY_SUCCESS;
+    }
+    if (status == POWER_STATUS_OFF || status == POWER_STATUS_SUSPEND || status == POWER_STATUS_STANDBY) {
+        uint32_t cur = 0;
+        if (mConnector->GetBrightness(cur) == DISPLAY_SUCCESS && cur > 0) {
+            mSavedBacklight = cur;
+        }
+        mConnector->SetBrightness(0);
+    } else if (status == POWER_STATUS_ON) {
+        uint32_t restore = (mSavedBacklight > 0) ? mSavedBacklight : 128;
+        mConnector->SetBrightness(restore);
+    }
+    mPowerStatus = status;
     return DISPLAY_SUCCESS;
 }
 
