@@ -148,34 +148,20 @@ static std::vector<uint8_t> BuildCameraAbilityVec(bool isFront, const Sm8850Came
     meta->addEntry(OHOS_SENSOR_ORIENTATION, &orientation, 1);
 
     // Basic stream configurations: (format, width, height) tuples
-    // 1 = RGBA_8888, 3 = YCRCB_420_SP (NV21), 4 = YCBCR_420_SP (NV12), 5 = JPEG
+    // Parsed directly by CameraManager::ParseBasicCapability into preview/photo/video profiles
     int32_t basicCfg[] = {
+        OHOS_CAMERA_FORMAT_RGBA_8888, 640, 480,
+        OHOS_CAMERA_FORMAT_RGBA_8888, 1280, 720,
+        OHOS_CAMERA_FORMAT_RGBA_8888, 1920, 1080,
         OHOS_CAMERA_FORMAT_YCRCB_420_SP, 640, 480,
         OHOS_CAMERA_FORMAT_YCRCB_420_SP, 1280, 720,
         OHOS_CAMERA_FORMAT_YCRCB_420_SP, 1920, 1080,
-        OHOS_CAMERA_FORMAT_RGBA_8888, 640, 480,
-        OHOS_CAMERA_FORMAT_RGBA_8888, 1280, 720,
+        OHOS_CAMERA_FORMAT_JPEG, 640, 480,
         OHOS_CAMERA_FORMAT_JPEG, 1280, 720,
         OHOS_CAMERA_FORMAT_JPEG, 1920, 1080,
     };
     meta->addEntry(OHOS_ABILITY_STREAM_AVAILABLE_BASIC_CONFIGURATIONS,
                    basicCfg, sizeof(basicCfg) / sizeof(basicCfg[0]));
-
-    // Extend stream configurations:
-    // mode=0 (NORMAL), streamType 0=PREVIEW, 1=VIDEO, 2=PHOTO, terminated by -1
-    int32_t extendCfg[] = {
-        0,
-        0, OHOS_CAMERA_FORMAT_YCRCB_420_SP, 640, 480, 0,
-           OHOS_CAMERA_FORMAT_YCRCB_420_SP, 1280, 720, 0,
-           OHOS_CAMERA_FORMAT_YCRCB_420_SP, 1920, 1080, 0, -1,
-        1, OHOS_CAMERA_FORMAT_YCRCB_420_SP, 1280, 720, 30,
-           OHOS_CAMERA_FORMAT_YCRCB_420_SP, 1920, 1080, 30, -1,
-        2, OHOS_CAMERA_FORMAT_JPEG, 1280, 720, 0,
-           OHOS_CAMERA_FORMAT_JPEG, 1920, 1080, 0, -1,
-        -1
-    };
-    meta->addEntry(OHOS_ABILITY_STREAM_AVAILABLE_EXTEND_CONFIGURATIONS,
-                   extendCfg, sizeof(extendCfg) / sizeof(extendCfg[0]));
 
     int32_t fpsRanges[] = { 15, 30, 30, 30 };
     meta->addEntry(OHOS_ABILITY_FPS_RANGES, fpsRanges, 4);
