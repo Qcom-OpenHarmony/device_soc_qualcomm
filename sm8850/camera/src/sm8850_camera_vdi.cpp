@@ -411,7 +411,7 @@ public:
             attr.streamId_ = kv.second->info.streamId_;
             attr.width_ = kv.second->info.width_;
             attr.height_ = kv.second->info.height_;
-            attr.overrideFormat_ = kv.second->info.format_;
+            attr.overrideFormat_ = (kv.second->info.intent_ == PREVIEW) ? 12 : kv.second->info.format_;
             attr.overrideDataspace_ = kv.second->info.dataspace_;
             attr.producerUsage_ = BUFFER_USAGE_CPU_READ | BUFFER_USAGE_CPU_WRITE | BUFFER_USAGE_MEM_DMA;
             attr.producerBufferCount_ = 4;
@@ -463,7 +463,8 @@ public:
         reqCfg.width = st->info.width_ > 0 ? st->info.width_ : 640;
         reqCfg.height = st->info.height_ > 0 ? st->info.height_ : 480;
         reqCfg.strideAlignment = 64;
-        reqCfg.format = st->info.format_;
+        reqCfg.format = (st->info.encodeType_ == ENCODE_TYPE_JPEG || st->info.intent_ == STILL_CAPTURE)
+            ? st->info.format_ : 12; // PIXEL_FMT_RGBA_8888 for direct Turnip Vulkan RenderService sampling
         reqCfg.usage = BUFFER_USAGE_CPU_READ | BUFFER_USAGE_CPU_WRITE | BUFFER_USAGE_MEM_DMA;
         reqCfg.timeout = 0;
 
