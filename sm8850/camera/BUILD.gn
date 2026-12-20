@@ -4,17 +4,24 @@ ohos_shared_library("camera_host_vdi_impl_1.0") {
   sources = [ "src/sm8850_camera_vdi.cpp" ]
 
   include_dirs = [
+    "include/uapi",
+    "src",
     "//drivers/peripheral/camera/vdi_base/interfaces",
     "//drivers/peripheral/camera/vdi_base/interfaces/v1_0",
     "//drivers/peripheral/camera/vdi_base/common/include",
     "//drivers/interface/camera/metadata/include",
   ]
 
-  defines = [ "OHOS_PLATFORM" ]
+  defines = [
+    "OHOS_PLATFORM",
+    "BIT(n)=(1U<<(n))",
+  ]
 
   cflags_cc = [
     "-Wno-unused-parameter",
     "-Wno-unused-function",
+    "-Wno-array-bounds",
+    "-Wno-c99-extensions",
   ]
 
   external_deps = [

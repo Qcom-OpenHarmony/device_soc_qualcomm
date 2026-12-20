@@ -74,6 +74,9 @@ uint32_t Allocator::UpdatePixelInfo(BufferInfo &bufferInfo)
             case PIXEL_FMT_BGRA_5551:
                 bufferInfo.bitsPerPixel_ = 16; // 16 bits per pixel
                 break;
+            case 38: // PIXEL_FMT_BLOB (Camera JPEG / MediaCodec bitstream)
+                bufferInfo.bitsPerPixel_ = 8; // 8 bits per pixel
+                break;
             default:
                 DISPLAY_LOGE("the format can not support %{public}d", bufferInfo.format_);
                 return DISPLAY_NOT_SUPPORT;
@@ -87,7 +90,9 @@ uint32_t Allocator::UpdatePixelInfo(BufferInfo &bufferInfo)
 int32_t Allocator::UpdateRGBStrideAndSize(BufferInfo &bufferInfo)
 {
     bufferInfo.widthStride_ = AlignUp(bufferInfo.width_, WIDTH_ALIGN);
-    bufferInfo.heightStride_ = AlignUp(bufferInfo.height_, HEIGHT_ALIGN);
+    bufferInfo.heightStride_ = (static_cast<int32_t>(bufferInfo.format_) == 38 && bufferInfo.height_ == 1)
+                                   ? 1
+                                   : AlignUp(bufferInfo.height_, HEIGHT_ALIGN);
     bufferInfo.size_ = bufferInfo.widthStride_ * bufferInfo.heightStride_ * bufferInfo.bytesPerPixel_;
     return DISPLAY_SUCCESS;
 }
