@@ -6,5 +6,6 @@ group("sm8850_soc_group") {
     "display:display_buffer_model",
     "display:display_composer_model",
     "gpu:sm8850_gpu",
+    "sensor:libhdi_sensor_impl",
   ]
 }

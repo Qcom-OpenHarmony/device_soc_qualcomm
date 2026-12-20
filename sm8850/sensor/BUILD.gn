@@ -1,0 +1,31 @@
+import("//build/ohos.gni")
+
+ohos_shared_library("libhdi_sensor_impl") {
+  include_dirs = [
+    "//drivers/peripheral/sensor/interfaces/include",
+    "//drivers/peripheral/sensor/interfaces/v1_0",
+    "//drivers/peripheral/sensor/utils/include",
+  ]
+
+  sources = [ "sm8850_sensor_vdi.cpp" ]
+
+  cflags_cc = [
+    "-Wall",
+    "-Wextra",
+    "-Wno-unused-parameter",
+    "-fno-exceptions",
+  ]
+
+  external_deps = [
+    "c_utils:utils",
+    "drivers_interface_sensor:libsensor_stub_3.0",
+    "hdf_core:libhdf_host",
+    "hdf_core:libhdf_utils",
+    "hilog:libhilog",
+    "ipc:ipc_single",
+  ]
+
+  install_images = [ chipset_base_dir ]
+  subsystem_name = "qualcomm_products"
+  part_name = "qualcomm_products"
+}
