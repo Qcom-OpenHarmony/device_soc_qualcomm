@@ -10,6 +10,8 @@ ohos_shared_library("camera_host_vdi_impl_1.0") {
     "//drivers/interface/camera/metadata/include",
   ]
 
+  defines = [ "OHOS_PLATFORM" ]
+
   cflags_cc = [
     "-Wno-unused-parameter",
     "-Wno-unused-function",
