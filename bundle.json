@@ -23,7 +23,9 @@
             "components": [
                 "bounds_checking_function",
                 "c_utils",
+                "drivers_interface_audio",
                 "drivers_interface_display",
+                "drivers_interface_sensor",
                 "graphic_surface",
                 "hdf_core",
                 "hilog",
