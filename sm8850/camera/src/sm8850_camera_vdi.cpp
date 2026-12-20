@@ -226,9 +226,6 @@ static std::vector<uint8_t> BuildCameraAbilityVec(bool isFront, const Sm8850Came
     int32_t thumbSizes[] = { 0, 0, 320, 240 };
     meta->addEntry(OHOS_JPEG_AVAILABLE_THUMBNAIL_SIZES, thumbSizes, 4);
 
-    uint8_t camModes[] = { 0 };
-    meta->addEntry(OHOS_ABILITY_CAMERA_MODES, camModes, 1);
-
     std::vector<uint8_t> vec;
     MetadataUtils::ConvertMetadataToVec(meta, vec);
     return vec;
