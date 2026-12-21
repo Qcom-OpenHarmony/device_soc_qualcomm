@@ -83,18 +83,21 @@ struct SensorDesc {
 };
 
 // Verified physical + ADSP fusion sensors on OnePlus Pad 3 Pro (SM8850P)
+// Note: OH7 screen_sensor_connector.cpp maps raw BMI3x0 axes directly
+// (landscape upright: raw_x≈+9.8, raw_y≈0 -> degree=270 -> Rotation 0°).
+// Keeping rotateLandscape=false aligns all 4 orientations (0/90/180/270).
 const SensorDesc g_sensorTable[] = {
     {
         SENSOR_TYPE_ACCELEROMETER, "BMI3x0 Accelerometer", "Bosch", "accel",
-        156.9064f, 0.004788f, 0.25f, 2500000LL, 200000000LL, false, EventKind::VEC3, true
+        156.9064f, 0.004788f, 0.25f, 2500000LL, 200000000LL, false, EventKind::VEC3, false
     },
     {
         SENSOR_TYPE_GYROSCOPE, "BMI3x0 Gyroscope", "Bosch", "gyro",
-        34.9066f, 0.001065f, 0.70f, 2500000LL, 200000000LL, false, EventKind::VEC3, true
+        34.9066f, 0.001065f, 0.70f, 2500000LL, 200000000LL, false, EventKind::VEC3, false
     },
     {
         SENSOR_TYPE_MAGNETIC_FIELD, "AK09919 Magnetometer", "AKM", "mag",
-        4912.0f, 0.15f, 1.10f, 10000000LL, 200000000LL, false, EventKind::VEC3, true
+        4912.0f, 0.15f, 1.10f, 10000000LL, 200000000LL, false, EventKind::VEC3, false
     },
     {
         SENSOR_TYPE_AMBIENT_LIGHT, "STK36C01 Ambient Light", "Sensortek", "ambient_light",
@@ -110,23 +113,23 @@ const SensorDesc g_sensorTable[] = {
     },
     {
         SENSOR_TYPE_GRAVITY, "QTI ADSP Gravity", "Qualcomm", "gravity",
-        19.6133f, 0.01f, 0.30f, 5000000LL, 200000000LL, false, EventKind::GRAVITY3, true
+        19.6133f, 0.01f, 0.30f, 5000000LL, 200000000LL, false, EventKind::GRAVITY3, false
     },
     {
         SENSOR_TYPE_LINEAR_ACCELERATION, "QTI ADSP Linear Acceleration", "Qualcomm", "gravity",
-        156.9064f, 0.01f, 0.30f, 5000000LL, 200000000LL, false, EventKind::LINACCEL3, true
+        156.9064f, 0.01f, 0.30f, 5000000LL, 200000000LL, false, EventKind::LINACCEL3, false
     },
     {
         SENSOR_TYPE_ROTATION_VECTOR, "QTI ADSP Rotation Vector", "Qualcomm", "rotv",
-        1.0f, 0.001f, 0.50f, 5000000LL, 200000000LL, false, EventKind::QUAT4, true
+        1.0f, 0.001f, 0.50f, 5000000LL, 200000000LL, false, EventKind::QUAT4, false
     },
     {
         SENSOR_TYPE_GAME_ROTATION_VECTOR, "QTI ADSP Game Rotation Vector", "Qualcomm", "game_rv",
-        1.0f, 0.001f, 0.40f, 5000000LL, 200000000LL, false, EventKind::QUAT4, true
+        1.0f, 0.001f, 0.40f, 5000000LL, 200000000LL, false, EventKind::QUAT4, false
     },
     {
         SENSOR_TYPE_GEOMAGNETIC_ROTATION_VECTOR, "QTI ADSP Geomagnetic RV", "Qualcomm", "geomag_rv",
-        1.0f, 0.001f, 0.40f, 10000000LL, 200000000LL, false, EventKind::QUAT4, true
+        1.0f, 0.001f, 0.40f, 10000000LL, 200000000LL, false, EventKind::QUAT4, false
     },
 };
 

@@ -731,6 +731,15 @@ int32_t HdiDrmComposition::ApplyPlane(HdiDrmLayer &layer,
                                       drmModeAtomicReqPtr pset)
 {
     int fenceFd = layer.GetAcquireFenceFd();
+    // SM8850 msm_drm.ko has a bug in msm_dma_resv_get_excl() that unconditionally
+    // falls through to `error: return NULL` and wipes new_plane_state->fence (IN_FENCE_FD).
+    // Wait on the GPU acquire fence here on CompThread before committing to DRM so SDE
+    // never scans out an in-flight / stale GPU buffer under heavy Vulkan load.
+    if (fenceFd >= 0) {
+        if (sync_wait(fenceFd, 1000) < 0 && errno != ETIME) {
+            DISPLAY_LOGW("sync_wait acquire fence %{public}d failed errno %{public}d", fenceFd, errno);
+        }
+    }
     const IRect& sourceRect = layer.GetLayerCrop();
     const IRect& displayRect = layer.GetLayerDisplayRect();
 
