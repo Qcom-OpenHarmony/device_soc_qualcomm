@@ -227,6 +227,13 @@ bool HdiDrmComposition::ScalerValidate(HdiLayer* layer, bool& needSplit, bool& n
         return true;
     }
 
+    // SM8850 DMA pipes (e.g. plane143/plane147) have no QSEED3 hardware scaler, and
+    // scaled downsampled layers (such as 339x480->1696x2400 blur snapshots) fail
+    // _sde_atomic_check_decimation_scaler with -EINVAL. Route scaled layers to GPU composition.
+    DISPLAY_LOGD("scaled layer [%{public}dx%{public}d -> %{public}dx%{public}d] routed to client GPU composition",
+        srcWidth, srcHeight, dstWidth, dstHeight);
+    return false;
+
     /*scaling width > 2048, need split*/
     if(srcWidth > HSIZE_IN ||
         dstWidth > HSIZE_OUT) {
