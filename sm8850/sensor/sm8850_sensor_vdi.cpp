@@ -752,8 +752,10 @@ private:
                 out[1] = x;
                 out[2] = z;
             } else {
+                // OH7 screen_sensor_connector.cpp maps (x=+9.8,y=0)->0° and (x=-9.8,y=0)->180°
+                // correctly on raw BMI3x0 axes, while portrait (90°/270°) has Y inverted.
                 out[0] = x;
-                out[1] = y;
+                out[1] = -y;
                 out[2] = z;
             }
         };
