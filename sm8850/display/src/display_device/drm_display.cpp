@@ -222,7 +222,7 @@ int32_t DrmDisplay::PushFirstFrame()
     ret = hdiImpl->AllocMem(info, buffer);
     hdiImpl->Mmap(*buffer);
     DISPLAY_LOGD("buffer addr %{public}p", buffer->virAddr);
-    memset(buffer->virAddr, 120, buffer->size);
+    memset(buffer->virAddr, 0, buffer->size);
     hdiImpl->Unmap(*buffer);
     DISPLAY_CHK_RETURN((ret != DISPLAY_SUCCESS), DISPLAY_FAILURE, DISPLAY_LOGE("can not alloc memory"));
     mClientLayer->SetLayerBuffer(buffer, -1);

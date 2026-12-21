@@ -15,6 +15,8 @@
 
 #ifndef HDI_DRM_LAYER_H
 #define HDI_DRM_LAYER_H
+#include <deque>
+#include <sys/stat.h>
 #include <xf86drm.h>
 #include <xf86drmMode.h>
 #include "buffer_handle.h"
@@ -52,6 +54,17 @@ public:
     DrmGemBuffer *GetGemBuffer(int drmFd);
 
 private:
+    struct GemCacheEntry {
+        dev_t dev = 0;
+        ino_t ino = 0;
+        int32_t width = 0;
+        int32_t height = 0;
+        int32_t stride = 0;
+        int32_t format = 0;
+        std::unique_ptr<DrmGemBuffer> buffer;
+    };
+    static constexpr size_t MAX_GEM_CACHE_SIZE = 6;
+    std::deque<GemCacheEntry> mGemCache;
     std::unique_ptr<DrmGemBuffer> mCurrentBuffer;
     std::unique_ptr<DrmGemBuffer> mLastBuffer;
 };

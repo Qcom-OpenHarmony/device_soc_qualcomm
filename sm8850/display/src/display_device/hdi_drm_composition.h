@@ -50,7 +50,7 @@ public:
     HdiDrmComposition(const std::shared_ptr<DrmConnector> &connector,
                                       const std::shared_ptr<DrmCrtc> &crtc,
                                       const std::shared_ptr<DrmDevice> &drmDevice);
-    ~HdiDrmComposition() override {}
+    ~HdiDrmComposition() override;
     int32_t Init() override;
     int32_t SetLayers(std::vector<HdiLayer *> &layers, HdiLayer &clientLayer) override;
     int32_t Apply(bool modeSet) override;
@@ -75,6 +75,7 @@ private:
     IRect mOverlapRect;
     int mDisplayWidth = 1920;
     int mDisplayHeight = 1080;
+    int32_t mPrevOutFence = -1;
     static const int MAX_RESTART_COUNT = 8;
 private:
     bool DimensionValidate(HdiLayer* layer, bool& needSplit);

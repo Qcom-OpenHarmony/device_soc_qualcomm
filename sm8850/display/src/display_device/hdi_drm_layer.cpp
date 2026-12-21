@@ -82,7 +82,45 @@ bool DrmGemBuffer::IsValid()
 DrmGemBuffer *HdiDrmLayer::GetGemBuffer(int drmFd)
 {
     DISPLAY_LOGD();
-    std::unique_ptr<DrmGemBuffer> ptr = std::make_unique<DrmGemBuffer>(drmFd, *GetCurrentBuffer());
+    HdiLayerBuffer *cur = GetCurrentBuffer();
+    if (cur == nullptr) {
+        return nullptr;
+    }
+
+    struct stat st = {};
+    if (cur->GetFb() >= 0 && fstat(cur->GetFb(), &st) == 0 && st.st_ino != 0) {
+        for (auto it = mGemCache.begin(); it != mGemCache.end(); ++it) {
+            if (it->dev == st.st_dev && it->ino == st.st_ino &&
+                it->width == cur->GetWight() && it->height == cur->GetHeight() &&
+                it->stride == cur->GetStride() && it->format == cur->GetFormat()) {
+                if (it != mGemCache.begin()) {
+                    GemCacheEntry hit = std::move(*it);
+                    mGemCache.erase(it);
+                    mGemCache.push_front(std::move(hit));
+                }
+                return mGemCache.front().buffer.get();
+            }
+        }
+        auto ptr = std::make_unique<DrmGemBuffer>(drmFd, *cur);
+        if (!ptr->IsValid()) {
+            return nullptr;
+        }
+        GemCacheEntry entry;
+        entry.dev = st.st_dev;
+        entry.ino = st.st_ino;
+        entry.width = cur->GetWight();
+        entry.height = cur->GetHeight();
+        entry.stride = cur->GetStride();
+        entry.format = cur->GetFormat();
+        entry.buffer = std::move(ptr);
+        mGemCache.push_front(std::move(entry));
+        if (mGemCache.size() > MAX_GEM_CACHE_SIZE) {
+            mGemCache.pop_back();
+        }
+        return mGemCache.front().buffer.get();
+    }
+
+    std::unique_ptr<DrmGemBuffer> ptr = std::make_unique<DrmGemBuffer>(drmFd, *cur);
     mLastBuffer = std::move(mCurrentBuffer);
     mCurrentBuffer = std::move(ptr);
     return mCurrentBuffer.get();

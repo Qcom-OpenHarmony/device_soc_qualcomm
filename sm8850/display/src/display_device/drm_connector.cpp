@@ -61,20 +61,29 @@ void DrmConnector::InitModes(drmModeConnector c)
     DISPLAY_LOGD("id %{public}d  mode size %{public}d", mId, c.count_modes);
     mModes.clear();
     mPreferenceId = INVALID_MODE_ID;
+    int32_t preferredFlagId = INVALID_MODE_ID;
     uint32_t bestPixels = 0;
     uint32_t bestVrefresh = 0;
     for (int i = 0; i < c.count_modes; i++) {
         drmModeModeInfoPtr mode = c.modes + i;
         DISPLAY_LOGI("mode[%{public}d]: %{public}dx%{public}d@%{public}dHz type=0x%{public}x name=%{public}s",
             i, mode->hdisplay, mode->vdisplay, mode->vrefresh, mode->type, mode->name);
+        if ((mode->type & DRM_MODE_TYPE_PREFERRED) && preferredFlagId == INVALID_MODE_ID) {
+            preferredFlagId = i;
+        }
         uint32_t pixels = static_cast<uint32_t>(mode->hdisplay) * static_cast<uint32_t>(mode->vdisplay);
-        // Prefer highest native resolution and highest refresh rate (e.g., 3392x2400@144Hz on Pad 3 Pro)
         if (pixels > bestPixels || (pixels == bestPixels && mode->vrefresh > bestVrefresh)) {
             bestPixels = pixels;
             bestVrefresh = mode->vrefresh;
             mPreferenceId = i;
         }
         mModes.emplace(i, DrmMode { *mode, i });
+    }
+    // Prefer kernel DRM_MODE_TYPE_PREFERRED mode (3392x2400@120Hz on Pad 3 Pro, matching hardware VBlank)
+    // so RenderService activeMode refreshRate matches actual hardware VSync period (8.333ms).
+    if (preferredFlagId != INVALID_MODE_ID) {
+        mPreferenceId = preferredFlagId;
+        bestVrefresh = mModes[preferredFlagId].GetModeInfoPtr()->vrefresh;
     }
     DISPLAY_LOGI("selected preferred mode id=%{public}d (%{public}u Hz) out of %{public}zd modes",
         mPreferenceId, bestVrefresh, mModes.size());

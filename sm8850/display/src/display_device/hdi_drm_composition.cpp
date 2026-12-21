@@ -15,7 +15,10 @@
  */
 
 #include "hdi_drm_composition.h"
+#include <array>
 #include <cerrno>
+#include <libsync.h>
+#include <unordered_map>
 #include "hdi_drm_layer.h"
 #include <parameters.h>
 
@@ -28,6 +31,14 @@ HdiDrmComposition::HdiDrmComposition(const std::shared_ptr<DrmConnector> &connec
     : mDrmDevice(drmDevice), mConnector(connector), mCrtc(crtc)
 {
     DISPLAY_LOGD();
+}
+
+HdiDrmComposition::~HdiDrmComposition()
+{
+    if (mPrevOutFence >= 0) {
+        close(mPrevOutFence);
+        mPrevOutFence = -1;
+    }
 }
 
 int32_t HdiDrmComposition::Init()
@@ -635,31 +646,48 @@ static int32_t SetPixelBlendModeProperty(DrmPlane &drmPlane,
                             drmModeAtomicReqPtr req,
                             uint32_t mode)
 {
-    drmModePropertyPtr prop = drmModeGetProperty(drmPlane.GetDrmFd(), drmPlane.GetPropBlendId());
+    // Cache static enum values per property ID so we don't issue drmModeGetProperty() every frame.
+    static std::unordered_map<uint32_t, std::array<uint64_t, 3>> blendCache;
+    uint32_t propId = drmPlane.GetPropBlendId();
+    auto it = blendCache.find(propId);
+    if (it == blendCache.end()) {
+        drmModePropertyPtr prop = drmModeGetProperty(drmPlane.GetDrmFd(), propId);
+        if (prop == nullptr) {
+            return -EINVAL;
+        }
+        std::array<uint64_t, 3> vals = {
+            GetEnumValue(prop, "None"),
+            GetEnumValue(prop, "Pre-multiplied"),
+            GetEnumValue(prop, "Coverage"),
+        };
+        drmModeFreeProperty(prop);
+        it = blendCache.emplace(propId, vals).first;
+    }
 
-    uint64_t value = 0;
+    uint64_t value = UINT64_MAX;
     switch (mode) {
     case BLEND_NONE:
-        value = GetEnumValue(prop, "None");
+        value = it->second[0];
         break;
     case BLEND_SRCOVER:
-        value = GetEnumValue(prop, "Pre-multiplied");
+        value = it->second[1];
         break;
     case BLEND_CLEAR:
     case BLEND_SRC:
     case BLEND_DST:
     case BLEND_ADD:
-        value = GetEnumValue(prop, "Coverage");
+        value = it->second[2];
         break;
     default:
         DISPLAY_LOGD("PixelBlend mode=%{public}u not found", mode);
-        drmModeFreeProperty(prop);
         return -EINVAL;
     }
-    drmModeFreeProperty(prop);
+    if (value == UINT64_MAX) {
+        return -EINVAL;
+    }
 
     DISPLAY_LOGD("PixelBlend mode=%{public}u value=%{public}lu", mode, value);
-    return drmModeAtomicAddProperty(req, drmPlane.GetId(), drmPlane.GetPropBlendId(), value);
+    return drmModeAtomicAddProperty(req, drmPlane.GetId(), propId, value);
 }
 
 static int32_t SetTransformProperty(DrmPlane &drmPlane,
@@ -878,6 +906,7 @@ int32_t HdiDrmComposition::Apply(bool modeSet)
     int ret = 0;
     std::unique_ptr<DrmModeBlock> modeBlock;
     int drmFd = mDrmDevice->GetDrmFd();
+    bool needModeSet = modeSet || mCrtc->NeedModeSet();
 
     ret = UpdateMode(modeBlock);
     DISPLAY_CHK_RETURN((ret != DISPLAY_SUCCESS), DISPLAY_FAILURE, DISPLAY_LOGE("update mode failed"));
@@ -925,15 +954,41 @@ int32_t HdiDrmComposition::Apply(bool modeSet)
         drmSetMaster(drmFd);
     }
 
-    uint32_t flags = DRM_MODE_ATOMIC_ALLOW_MODESET;
-
-    ret = drmModeAtomicCommit(drmFd, atomicReqPtr.Get(), flags, nullptr);
+    if (needModeSet) {
+        ret = drmModeAtomicCommit(drmFd, atomicReqPtr.Get(), DRM_MODE_ATOMIC_ALLOW_MODESET, nullptr);
+    } else {
+        ret = drmModeAtomicCommit(drmFd, atomicReqPtr.Get(), DRM_MODE_ATOMIC_NONBLOCK, nullptr);
+        if (ret != 0 && errno == EBUSY) {
+            if (crtcOutFence >= 0) {
+                close(crtcOutFence);
+                crtcOutFence = -1;
+            }
+            if (mPrevOutFence >= 0) {
+                sync_wait(mPrevOutFence, 20);
+            }
+            ret = drmModeAtomicCommit(drmFd, atomicReqPtr.Get(), DRM_MODE_ATOMIC_NONBLOCK, nullptr);
+        }
+        if (ret != 0) {
+            if (crtcOutFence >= 0) {
+                close(crtcOutFence);
+                crtcOutFence = -1;
+            }
+            ret = drmModeAtomicCommit(drmFd, atomicReqPtr.Get(), DRM_MODE_ATOMIC_ALLOW_MODESET, nullptr);
+        }
+    }
     if (ret != 0) {
         if (crtcOutFence >= 0) {
             close(crtcOutFence);
         }
         DISPLAY_LOGE("drmModeAtomicCommit failed %{public}d errno %{public}d", ret, errno);
         return DISPLAY_FAILURE;
+    }
+    if (mPrevOutFence >= 0) {
+        close(mPrevOutFence);
+        mPrevOutFence = -1;
+    }
+    if (crtcOutFence >= 0) {
+        mPrevOutFence = dup(crtcOutFence);
     }
     // Distribute duplicated release/present fence to clientLayer and every active plane layer,
     // then close the original crtcOutFence so sync_file FDs never leak.
