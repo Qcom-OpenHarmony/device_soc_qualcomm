@@ -156,11 +156,11 @@ int32_t HdiDisplay::GetDisplayReleaseFence(uint32_t *num, uint32_t *layers, int3
             *(layers + i) = layer->GetId();
         }
         if (fences != nullptr) {
-            /* DisplayCmdResponser::ReplyCommitAndGetReleaseFence packs fences
-             * with dupFd=false (non-owning HdifdParcelable::Move()), so VDI
-             * retains ownership in HdiLayer::mReleaseFence and returns the
-             * borrowed fd directly without dup() to prevent sync_file leaks. */
-            *(fences + i) = layer->GetReleaseFenceFd();
+            /* OpenHarmony 7.0.0.39 DisplayCmdResponser::ReplyCommitAndGetReleaseFence
+             * calls CloseFenceFd(commitInfo.fences[i]) after packing, so return a
+             * duplicated fd owned by the responder to avoid closing HdiLayer's fd. */
+            int fd = layer->GetReleaseFenceFd();
+            *(fences + i) = (fd >= 0) ? dup(fd) : -1;
         }
         DISPLAY_LOGD("layer id %{public}d fencefd %{public}d", layer->GetId(), layer->GetReleaseFenceFd());
         i++;
