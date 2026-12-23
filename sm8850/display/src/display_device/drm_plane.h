@@ -52,6 +52,7 @@ const std::string PROP_SRC_H_ID = "SRC_H";
 const std::string PROP_ZPOS_ID = "zpos";
 const std::string PROP_ROTATION_ID = "rotation";
 const std::string PROP_BLEND_ID = "pixel blend mode";
+const std::string PROP_SDE_BLEND_OP_ID = "blend_op";
 const std::string PROP_ALPHA_ID = "alpha";
 
 const std::string PROP_PLANE_DEGAMMA_LUT_ID = "PLANE_DEGAMMA_LUT";

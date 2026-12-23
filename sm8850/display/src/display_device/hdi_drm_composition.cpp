@@ -635,18 +635,19 @@ int32_t HdiDrmComposition::SetSrcProperty(DrmPlane &drmPlane,
     return DISPLAY_SUCCESS;
 }
 
-static uint64_t GetEnumValue(drmModePropertyPtr prop, const char *name)
+static uint64_t GetEnumValue(drmModePropertyPtr prop, const char *name, const char *altName = nullptr)
 {
     for (int i = 0; i < prop->count_enums; i++) {
-        if (!strcmp(name, prop->enums[i].name)) {
+        if (!strcmp(name, prop->enums[i].name) ||
+            (altName != nullptr && !strcmp(altName, prop->enums[i].name))) {
             if (prop->flags & DRM_MODE_PROP_BITMASK) {
-                return 1 << prop->enums[i].value;
+                return 1ULL << prop->enums[i].value;
             } else {
                 return prop->enums[i].value;
             }
         }
     }
-    DISPLAY_CHK_RETURN((true), UINT64_MAX, DISPLAY_LOGE(" prop  %{public}s can't find value for enum  %{public}s",  prop->name, name));
+    DISPLAY_CHK_RETURN((true), UINT64_MAX, DISPLAY_LOGE(" prop %{public}s can't find value for enum %{public}s", prop->name, name));
 }
 
 static int32_t SetPixelBlendModeProperty(DrmPlane &drmPlane,
@@ -654,6 +655,8 @@ static int32_t SetPixelBlendModeProperty(DrmPlane &drmPlane,
                             uint32_t mode)
 {
     // Cache static enum values per property ID so we don't issue drmModeGetProperty() every frame.
+    // Supports both standard DRM "pixel blend mode" ("None"/"Pre-multiplied"/"Coverage")
+    // and Qualcomm MSM/SDE "blend_op" ("opaque"/"premultiplied"/"coverage").
     static std::unordered_map<uint32_t, std::array<uint64_t, 3>> blendCache;
     uint32_t propId = drmPlane.GetPropBlendId();
     auto it = blendCache.find(propId);
@@ -663,9 +666,9 @@ static int32_t SetPixelBlendModeProperty(DrmPlane &drmPlane,
             return -EINVAL;
         }
         std::array<uint64_t, 3> vals = {
-            GetEnumValue(prop, "None"),
-            GetEnumValue(prop, "Pre-multiplied"),
-            GetEnumValue(prop, "Coverage"),
+            GetEnumValue(prop, "None", "opaque"),
+            GetEnumValue(prop, "Pre-multiplied", "premultiplied"),
+            GetEnumValue(prop, "Coverage", "coverage"),
         };
         drmModeFreeProperty(prop);
         it = blendCache.emplace(propId, vals).first;
@@ -717,12 +720,32 @@ static int32_t SetAlphaProperty(DrmPlane &drmPlane,
                                 drmModeAtomicReqPtr pset,
                                 LayerAlpha alpha)
 {
-    uint8_t gAlpha = 255;
-    if (alpha.enGlobalAlpha)
-        gAlpha = alpha.gAlpha;
+    // Standard DRM "alpha" is 16-bit (0..65535), while Qualcomm MSM/SDE "alpha"
+    // is 8-bit (0..255). Query and cache the property max value per propId.
+    static std::unordered_map<uint32_t, uint64_t> alphaMaxCache;
+    uint32_t propId = drmPlane.GetPropAlphaId();
+    auto it = alphaMaxCache.find(propId);
+    if (it == alphaMaxCache.end()) {
+        uint64_t maxVal = 0xFFFF;
+        drmModePropertyPtr prop = drmModeGetProperty(drmPlane.GetDrmFd(), propId);
+        if (prop != nullptr) {
+            if (prop->count_values >= 2) {
+                maxVal = prop->values[1];
+            }
+            drmModeFreeProperty(prop);
+        }
+        it = alphaMaxCache.emplace(propId, maxVal).first;
+    }
 
-    DISPLAY_LOGD("alpha.enGlobalAlpha= %{public}d alpha= %{public}u", alpha.enGlobalAlpha, gAlpha);
-    return drmModeAtomicAddProperty(pset, drmPlane.GetId(), drmPlane.GetPropAlphaId(), Expand8to16(gAlpha));
+    uint8_t gAlpha = 255;
+    if (alpha.enGlobalAlpha) {
+        gAlpha = alpha.gAlpha;
+    }
+
+    uint64_t propVal = (it->second <= 0xFF) ? gAlpha : Expand8to16(gAlpha);
+    DISPLAY_LOGD("alpha.enGlobalAlpha= %{public}d alpha= %{public}u propVal= %{public}" PRIu64 "",
+        alpha.enGlobalAlpha, gAlpha, propVal);
+    return drmModeAtomicAddProperty(pset, drmPlane.GetId(), propId, propVal);
 }
 
 int32_t HdiDrmComposition::ApplyPlane(HdiDrmLayer &layer,

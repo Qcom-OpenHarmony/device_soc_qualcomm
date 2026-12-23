@@ -173,6 +173,11 @@ int32_t DrmPlane::Init(DrmDevice &drmDevice)
     }
 
     ret = drmDevice.GetPlaneProperty(*this, PROP_BLEND_ID, prop);
+    if (ret != DISPLAY_SUCCESS) {
+        // Qualcomm MSM/SDE exposes "blend_op" (opaque/premultiplied/coverage)
+        // instead of standard DRM "pixel blend mode".
+        ret = drmDevice.GetPlaneProperty(*this, PROP_SDE_BLEND_OP_ID, prop);
+    }
     if (ret == DISPLAY_SUCCESS) {
         mPropBlendId = prop.propId;
     }
