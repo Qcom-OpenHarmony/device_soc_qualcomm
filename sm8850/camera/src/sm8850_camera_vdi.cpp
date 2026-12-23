@@ -104,7 +104,29 @@ struct Sm8850CameraHwInfo {
     std::string frontCsiphyNode;
     std::string rearSensorNode;
     std::string frontSensorNode;
+    std::string flashLedPath;
+    int flashMaxBrightness = 255;
 };
+
+static bool WriteSysfsInt(const std::string &path, int value)
+{
+    int fd = open(path.c_str(), O_WRONLY | O_CLOEXEC);
+    if (fd < 0) {
+        HDF_LOGE("SM8850 open %{public}s failed: %{public}s", path.c_str(), strerror(errno));
+        return false;
+    }
+    char buf[32];
+    int len = snprintf(buf, sizeof(buf), "%d\n", value);
+    ssize_t n = write(fd, buf, static_cast<size_t>(len));
+    int savedErrno = errno;
+    close(fd);
+    if (n < 0) {
+        HDF_LOGE("SM8850 write %{public}s=%{public}d failed: %{public}s",
+                 path.c_str(), value, strerror(savedErrno));
+        return false;
+    }
+    return true;
+}
 
 static std::string ReadSysfsLine(const std::string &path)
 {
@@ -114,6 +136,30 @@ static std::string ReadSysfsLine(const std::string &path)
         std::getline(f, line);
     }
     return line;
+}
+
+static void ProbeFlashLed(Sm8850CameraHwInfo &hw)
+{
+    static const char *const kCandidates[] = {
+        "/sys/class/leds/white:flash-1",
+        "/sys/class/leds/yellow:flash-0",
+        "/sys/class/leds/amber:flash-2",
+    };
+    for (const char *dir : kCandidates) {
+        std::string bPath = std::string(dir) + "/brightness";
+        if (access(bPath.c_str(), F_OK) == 0) {
+            hw.flashLedPath = bPath;
+            std::string maxStr = ReadSysfsLine(std::string(dir) + "/max_brightness");
+            if (!maxStr.empty()) {
+                int m = atoi(maxStr.c_str());
+                if (m > 0) {
+                    hw.flashMaxBrightness = m;
+                }
+            }
+            hw.hasFlash = true;
+            break;
+        }
+    }
 }
 
 static int ReadCellIndex(const std::string &sysDir)
@@ -194,11 +240,14 @@ static Sm8850CameraHwInfo ProbeSm8850CameraHw()
         hw.frontSensorNode = sensorNodes[1].second;
     }
 
+    ProbeFlashLed(hw);
+
     HDF_LOGI("SM8850 Camera HW probe: crm=%{public}s sync=%{public}s isp=%{public}s "
-             "rear=(%{public}s,%{public}s) front=(%{public}s,%{public}s) flash=%{public}d",
+             "rear=(%{public}s,%{public}s) front=(%{public}s,%{public}s) flash=%{public}d led=%{public}s max=%{public}d",
              hw.crmNode.c_str(), hw.syncNode.c_str(), hw.ispNode.c_str(),
              hw.rearSensorNode.c_str(), hw.rearCsiphyNode.c_str(),
-             hw.frontSensorNode.c_str(), hw.frontCsiphyNode.c_str(), hw.hasFlash);
+             hw.frontSensorNode.c_str(), hw.frontCsiphyNode.c_str(),
+             hw.hasFlash, hw.flashLedPath.c_str(), hw.flashMaxBrightness);
     return hw;
 }
 
@@ -1882,6 +1931,10 @@ public:
     Sm8850CameraHostVdi() = default;
     ~Sm8850CameraHostVdi() override
     {
+        if (flashlightOn_ && !hw_.flashLedPath.empty()) {
+            WriteSysfsInt(hw_.flashLedPath, 0);
+            flashlightOn_ = false;
+        }
         CloseAllCameras();
     }
 
@@ -1897,8 +1950,13 @@ public:
 
     int32_t SetCallback(const sptr<ICameraHostVdiCallback> &callbackObj) override
     {
-        std::lock_guard<std::mutex> lk(mu_);
-        callback_ = callbackObj;
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            callback_ = callbackObj;
+        }
+        if (callbackObj && hw_.hasFlash && !hw_.flashLedPath.empty()) {
+            callbackObj->OnFlashlightStatus("lcam001", flashlightOn_ ? FLASHLIGHT_ON : FLASHLIGHT_OFF);
+        }
         return VDI_OK;
     }
 
@@ -1939,6 +1997,13 @@ public:
         }
         openDevices_.clear();
 
+        if (flashlightOn_ && !hw_.flashLedPath.empty()) {
+            WriteSysfsInt(hw_.flashLedPath, 0);
+            flashlightOn_ = false;
+            if (callback_) {
+                callback_->OnFlashlightStatus("lcam001", FLASHLIGHT_OFF);
+            }
+        }
         bool isFront = (cameraId == "lcam002");
         auto dev = new (std::nothrow) Sm8850CameraDeviceVdi(cameraId, isFront, hw_, callbackObj);
         if (!dev) {
@@ -1952,8 +2017,34 @@ public:
 
     int32_t SetFlashlight(const std::string &cameraId, bool isEnable) override
     {
-        (void)cameraId;
-        (void)isEnable;
+        sptr<ICameraHostVdiCallback> cb;
+        std::string ledPath;
+        int torchVal = 0;
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            if (abilities_.find(cameraId) == abilities_.end()) {
+                return INVALID_ARGUMENT;
+            }
+            if (!hw_.hasFlash || hw_.flashLedPath.empty() || cameraId == "lcam002") {
+                return METHOD_NOT_SUPPORTED;
+            }
+            if (!openDevices_.empty()) {
+                HDF_LOGW("SM8850 SetFlashlight rejected while camera is open");
+                return METHOD_NOT_SUPPORTED;
+            }
+            ledPath = hw_.flashLedPath;
+            torchVal = isEnable ? std::max(1, hw_.flashMaxBrightness / 2) : 0;
+            if (!WriteSysfsInt(ledPath, torchVal)) {
+                return DEVICE_ERROR;
+            }
+            flashlightOn_ = isEnable;
+            cb = callback_;
+        }
+        HDF_LOGI("SM8850 SetFlashlight %{public}s enable=%{public}d led=%{public}s val=%{public}d",
+                 cameraId.c_str(), isEnable, ledPath.c_str(), torchVal);
+        if (cb) {
+            cb->OnFlashlightStatus(cameraId, isEnable ? FLASHLIGHT_ON : FLASHLIGHT_OFF);
+        }
         return VDI_OK;
     }
 
@@ -1972,6 +2063,7 @@ public:
 private:
     Sm8850CameraHwInfo hw_;
     std::mutex mu_;
+    bool flashlightOn_ = false;
     sptr<ICameraHostVdiCallback> callback_;
     std::map<std::string, std::vector<uint8_t>> abilities_;
     std::map<std::string, sptr<Sm8850CameraDeviceVdi>> openDevices_;
