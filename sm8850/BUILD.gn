@@ -6,6 +6,7 @@ group("sm8850_soc_group") {
     "audio:libsm8850_audio_render_adapter",
     "bluetooth:libbt_vendor",
     "camera:camera_host_vdi_impl_1.0",
+    "codec:libOMX_Core",
     "display:display_buffer_model",
     "display:display_composer_model",
     "gpu:sm8850_gpu",
