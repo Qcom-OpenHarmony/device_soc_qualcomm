@@ -1,7 +1,10 @@
 import("//build/ohos.gni")
 
 ohos_shared_library("libsm8850_audio_render_adapter") {
-  sources = [ "src/sm8850_audio_render_adapter.c" ]
+  sources = [
+    "src/sm8850_audio_render_adapter.c",
+    "src/sm8850_spf_bus.c",
+  ]
 
   defines = [
     "AUDIO_HDI_SERVICE_MODE",

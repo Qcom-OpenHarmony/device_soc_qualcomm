@@ -3,43 +3,29 @@
  * SPDX-License-Identifier: Apache-2.0
  *
  * OpenHarmony 7.0 Primary Audio Render Adapter (libaudio_render_adapter.z.so)
- * for Qualcomm SM8850 (AudioReach SPF over /dev/aud_pasthru_adsp + /dev/msm_audio_ion)
+ * for Qualcomm SM8850 (AudioReach SPF over shared Sm8850SpfBus)
  * driving 6x NXP TFA9866 Smart Speaker Amplifiers over Primary LPAIF I2S/TDM.
  */
 
 #include <errno.h>
 #include <fcntl.h>
-#include <linux/dma-heap.h>
-#include <math.h>
-#include <poll.h>
 #include <pthread.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <sys/ioctl.h>
-#include <sys/mman.h>
 #include <unistd.h>
 
 #include "audio_if_lib_render.h"
 #include "audio_uhdf_log.h"
 #include "osal_mem.h"
+#include "sm8850_spf_bus.h"
 
 #ifdef HDF_LOG_TAG
 #undef HDF_LOG_TAG
 #endif
 #define HDF_LOG_TAG SM8850_AUDIO_RENDER
-
-#define AUDIO_IOCTL_MAGIC       'a'
-#define IOCTL_MAP_PHYS_ADDR     _IOW(AUDIO_IOCTL_MAGIC, 97, int)
-#define IOCTL_UNMAP_PHYS_ADDR   _IOW(AUDIO_IOCTL_MAGIC, 98, int)
-
-#define GPR_DOMAIN_ADSP         2
-#define GPR_DOMAIN_APPS         3
-#define SRC_PORT                0x20001001u
-#define APM_IID                 0x00000001u
-#define PRM_IID                 0x00000002u
 
 #define SG1_ID                  0x00004001u
 #define SG2_ID                  0x00004002u
@@ -52,57 +38,16 @@
 #define MOD_I2S_SINK            0x0700100Au
 #define CONT_CAP_GC             0x0B001001u
 
-#define APM_CMD_GRAPH_OPEN      0x01001000u
-#define APM_CMD_GRAPH_PREPARE   0x01001001u
-#define APM_CMD_GRAPH_START     0x01001002u
-#define APM_CMD_GRAPH_STOP      0x01001003u
-#define APM_CMD_GRAPH_CLOSE     0x01001004u
-#define APM_CMD_SET_CFG         0x01001006u
-#define APM_CMD_MEM_MAP         0x0100100Cu
-#define APM_CMD_MEM_UNMAP       0x0100100Du
-#define APM_CMD_CLOSE_ALL       0x01001013u
-#define APM_RSP_MEM_MAP         0x02001001u
-#define GPR_BASIC_RSP           0x02001005u
-#define PRM_CMD_REQ_HW_RSC      0x0100100Fu
-#define PRM_CMD_REL_HW_RSC      0x01001010u
-#define PRM_RSP_REQ_HW_RSC      0x02001002u
-#define PRM_RSP_REL_HW_RSC      0x02001003u
-#define DATA_CMD_WR_BUF_V2      0x0400100Au
-#define DATA_RSP_WR_BUF_DONE_V2 0x05001004u
-
 #define NUM_PERIODS             8u
 #define PERIOD_BYTES            16384u
 #define RING_BYTES              (NUM_PERIODS * PERIOD_BYTES)
 #define MAX_IN_FLIGHT           3u
-#define ALIGN8(x)               (((x) + 7u) & ~7u)
 
 static const char *const g_leftAmps[3]  = { "0-0034",  "0-0036",  "0-0037" };
 static const char *const g_rightAmps[3] = { "22-0034", "22-0036", "22-0037" };
 
-struct __attribute__((packed)) GprHdr {
-    uint32_t header;
-    uint8_t  dstDomainId;
-    uint8_t  srcDomainId;
-    uint8_t  clientData;
-    uint8_t  reserved;
-    uint32_t srcPort;
-    uint32_t dstPort;
-    uint32_t token;
-    uint32_t opcode;
-};
-
-struct __attribute__((packed)) ApmCmdHdr {
-    uint32_t payloadAddrLsw;
-    uint32_t payloadAddrMsw;
-    uint32_t memMapHandle;
-    uint32_t payloadSize;
-};
-
 struct Sm8850AudioState {
     pthread_mutex_t mtx;
-    int afd;
-    int ifd;
-    int hfd;
     int pfdTdm;
     int dmaBufFd;
     uint8_t *ringVirt;
@@ -111,6 +56,7 @@ struct Sm8850AudioState {
     uint32_t curSlot;
     uint32_t inFlight;
     uint32_t silentBufs;
+    bool spfAcquired;
     bool opened;
     bool started;
     bool ampsAwake;
@@ -127,9 +73,6 @@ struct Sm8850AudioState {
 
 static struct Sm8850AudioState g_st = {
     .mtx = PTHREAD_MUTEX_INITIALIZER,
-    .afd = -1,
-    .ifd = -1,
-    .hfd = -1,
     .pfdTdm = -1,
     .dmaBufFd = -1,
     .ringVirt = NULL,
@@ -138,6 +81,7 @@ static struct Sm8850AudioState g_st = {
     .curSlot = 0,
     .inFlight = 0,
     .silentBufs = 0,
+    .spfAcquired = false,
     .opened = false,
     .started = false,
     .ampsAwake = false,
@@ -151,18 +95,6 @@ static struct Sm8850AudioState g_st = {
     .chMode = AUDIO_CHANNEL_NORMAL,
     .totalFrames = 0,
 };
-
-static inline void Put32(uint8_t **p, uint32_t v)
-{
-    memcpy(*p, &v, 4);
-    *p += 4;
-}
-
-static inline void Put16(uint8_t **p, uint16_t v)
-{
-    memcpy(*p, &v, 2);
-    *p += 2;
-}
 
 static int TfaWriteReg(const char *dev, uint8_t reg, uint16_t val)
 {
@@ -222,88 +154,14 @@ static void SleepAllAmps(void)
     AUDIO_FUNC_LOGI("SM8850 powered down all 6 TFA9866 speaker amps");
 }
 
-static int SendGprSync(uint32_t dstPort, uint32_t opcode, const void *payload, uint32_t plen,
-                       bool hasApmHdr, uint32_t expectRsp, void *outBuf, size_t *outLen)
-{
-    if (g_st.afd < 0) return -1;
-    uint32_t total = (uint32_t)sizeof(struct GprHdr) +
-                     (hasApmHdr ? (uint32_t)sizeof(struct ApmCmdHdr) : 0u) + plen;
-    uint8_t *pkt = (uint8_t *)calloc(1, total);
-    if (!pkt) return -1;
-
-    struct GprHdr *h = (struct GprHdr *)pkt;
-    h->header = (((uint32_t)sizeof(struct GprHdr) / 4u) << 4) | (total << 8);
-    h->dstDomainId = GPR_DOMAIN_ADSP;
-    h->srcDomainId = GPR_DOMAIN_APPS;
-    h->srcPort = SRC_PORT;
-    h->dstPort = dstPort;
-    h->token = g_st.nextTok++;
-    h->opcode = opcode;
-
-    uint8_t *p = pkt + sizeof(struct GprHdr);
-    if (hasApmHdr) {
-        ((struct ApmCmdHdr *)p)->payloadSize = plen;
-        p += sizeof(struct ApmCmdHdr);
-    }
-    if (plen && payload) memcpy(p, payload, plen);
-
-    ssize_t w = write(g_st.afd, pkt, total);
-    free(pkt);
-    if (w < 0) {
-        AUDIO_FUNC_LOGE("SM8850 GPR write op=0x%{public}08x failed errno=%{public}d", opcode, errno);
-        return -1;
-    }
-
-    for (int tries = 0; tries < 24; tries++) {
-        struct pollfd pfd = { g_st.afd, POLLIN, 0 };
-        int pr = poll(&pfd, 1, 2000);
-        if (pr <= 0) {
-            AUDIO_FUNC_LOGE("SM8850 GPR timeout op=0x%{public}08x", opcode);
-            return -1;
-        }
-        uint8_t rb[512];
-        ssize_t r = read(g_st.afd, rb, sizeof(rb));
-        if (r < (ssize_t)sizeof(struct GprHdr)) continue;
-        struct GprHdr *rh = (struct GprHdr *)rb;
-        if (rh->opcode == DATA_RSP_WR_BUF_DONE_V2) {
-            if (g_st.inFlight > 0) g_st.inFlight--;
-            continue;
-        }
-        if (rh->opcode == GPR_BASIC_RSP && r >= (ssize_t)(sizeof(struct GprHdr) + 8)) {
-            uint32_t rop = 0, st = 0;
-            memcpy(&rop, rb + sizeof(struct GprHdr), 4);
-            memcpy(&st, rb + sizeof(struct GprHdr) + 4, 4);
-            if (rop == opcode) {
-                if (st != 0) {
-                    AUDIO_FUNC_LOGE("SM8850 GPR op=0x%{public}08x failed st=0x%{public}x", rop, st);
-                    return -1;
-                }
-                return 0;
-            }
-        } else if (expectRsp && rh->opcode == expectRsp) {
-            if (outBuf && outLen) {
-                size_t pl = (size_t)r - sizeof(struct GprHdr);
-                if (pl > *outLen) pl = *outLen;
-                memcpy(outBuf, rb + sizeof(struct GprHdr), pl);
-                *outLen = pl;
-            }
-            return 0;
-        }
-    }
-    return -1;
-}
-
 static void DrainDoneBuffers(int timeoutMs)
 {
-    if (g_st.afd < 0) return;
     while (g_st.inFlight > 0) {
-        struct pollfd pfd = { g_st.afd, POLLIN, 0 };
-        int pr = poll(&pfd, 1, timeoutMs);
-        if (pr <= 0) break;
         uint8_t rb[128];
-        ssize_t r = read(g_st.afd, rb, sizeof(rb));
-        if (r >= (ssize_t)sizeof(struct GprHdr)) {
-            struct GprHdr *rh = (struct GprHdr *)rb;
+        int r = Sm8850SpfPopData(SPF_CLIENT_RENDER, rb, sizeof(rb), timeoutMs);
+        if (r <= 0) break;
+        if (r >= (int)sizeof(struct SpfGprHdr)) {
+            struct SpfGprHdr *rh = (struct SpfGprHdr *)rb;
             if (rh->opcode == DATA_RSP_WR_BUF_DONE_V2 && g_st.inFlight > 0) {
                 g_st.inFlight--;
             }
@@ -312,43 +170,45 @@ static void DrainDoneBuffers(int timeoutMs)
     }
 }
 
+static void CloseRenderSubgraphsLocked(void)
+{
+    uint8_t mgmt[32];
+    memset(mgmt, 0, sizeof(mgmt));
+    uint8_t *p = mgmt;
+    SpfPut32(&p, APM_IID); SpfPut32(&p, 0x08001005); SpfPut32(&p, 16); SpfPut32(&p, 0);
+    SpfPut32(&p, 2); SpfPut32(&p, SG1_ID); SpfPut32(&p, SG2_ID);
+    Sm8850SpfSendSync(SPF_CLIENT_RENDER, APM_IID, APM_CMD_GRAPH_STOP, mgmt, 32, true, 0, NULL, NULL);
+    Sm8850SpfSendSync(SPF_CLIENT_RENDER, APM_IID, APM_CMD_GRAPH_CLOSE, mgmt, 32, true, 0, NULL, NULL);
+}
+
 static void StopSpfLocked(void)
 {
     SleepAllAmps();
-    if (g_st.started && g_st.afd >= 0) {
-        uint8_t mgmt[32];
-        memset(mgmt, 0, sizeof(mgmt));
-        uint8_t *p = mgmt;
-        Put32(&p, APM_IID); Put32(&p, 0x08001005); Put32(&p, 16); Put32(&p, 0);
-        Put32(&p, 2); Put32(&p, SG1_ID); Put32(&p, SG2_ID);
-        SendGprSync(APM_IID, APM_CMD_GRAPH_STOP, mgmt, 32, true, 0, NULL, NULL);
-        SendGprSync(APM_IID, APM_CMD_GRAPH_CLOSE, mgmt, 32, true, 0, NULL, NULL);
+    if (g_st.started && g_st.spfAcquired) {
+        CloseRenderSubgraphsLocked();
 
         uint8_t clkRel[24];
         memset(clkRel, 0, sizeof(clkRel));
-        p = clkRel;
-        Put32(&p, PRM_IID); Put32(&p, 0x0800102C); Put32(&p, 8); Put32(&p, 0);
-        Put32(&p, 1); Put32(&p, 0x100);
-        uint8_t rsp[16]; size_t rlen = sizeof(rsp);
-        SendGprSync(PRM_IID, PRM_CMD_REL_HW_RSC, clkRel, 24, true, PRM_RSP_REL_HW_RSC, rsp, &rlen);
+        uint8_t *p = clkRel;
+        SpfPut32(&p, PRM_IID); SpfPut32(&p, 0x0800102C); SpfPut32(&p, 8); SpfPut32(&p, 0);
+        SpfPut32(&p, 1); SpfPut32(&p, 0x100);
+        uint8_t rsp[16];
+        size_t rlen = sizeof(rsp);
+        Sm8850SpfSendSync(SPF_CLIENT_RENDER, PRM_IID, PRM_CMD_REL_HW_RSC, clkRel, 24, true,
+                          PRM_RSP_REL_HW_RSC, rsp, &rlen);
     }
-    if (g_st.memHandle && g_st.afd >= 0) {
-        SendGprSync(APM_IID, APM_CMD_MEM_UNMAP, &g_st.memHandle, 4, false, 0, NULL, NULL);
-        g_st.memHandle = 0;
-    }
-    if (g_st.ringVirt && g_st.ringVirt != MAP_FAILED) {
-        munmap(g_st.ringVirt, RING_BYTES);
-        g_st.ringVirt = NULL;
-    }
-    if (g_st.dmaBufFd >= 0) {
-        if (g_st.ifd >= 0) ioctl(g_st.ifd, IOCTL_UNMAP_PHYS_ADDR, (unsigned long)g_st.dmaBufFd);
-        close(g_st.dmaBufFd);
+    if (g_st.spfAcquired) {
+        Sm8850SpfUnmapFreeMem(SPF_CLIENT_RENDER, g_st.dmaBufFd, g_st.ringVirt, RING_BYTES, g_st.memHandle);
         g_st.dmaBufFd = -1;
+        g_st.ringVirt = NULL;
+        g_st.memHandle = 0;
+        Sm8850SpfRelease(SPF_CLIENT_RENDER);
+        g_st.spfAcquired = false;
     }
-    if (g_st.pfdTdm >= 0) { close(g_st.pfdTdm); g_st.pfdTdm = -1; }
-    if (g_st.hfd >= 0)    { close(g_st.hfd);    g_st.hfd = -1; }
-    if (g_st.ifd >= 0)    { close(g_st.ifd);    g_st.ifd = -1; }
-    if (g_st.afd >= 0)    { close(g_st.afd);    g_st.afd = -1; }
+    if (g_st.pfdTdm >= 0) {
+        close(g_st.pfdTdm);
+        g_st.pfdTdm = -1;
+    }
     g_st.started = false;
     g_st.inFlight = 0;
     g_st.curSlot = 0;
@@ -359,61 +219,27 @@ static bool StartSpfLocked(void)
     if (g_st.started) return true;
 
     g_st.pfdTdm = open("/dev/snd/pcmC0D14p", O_RDWR | O_NONBLOCK);
-    g_st.afd    = open("/dev/aud_pasthru_adsp", O_RDWR);
-    g_st.ifd    = open("/dev/msm_audio_ion", O_RDWR);
-    g_st.hfd    = open("/dev/dma_heap/system", O_RDWR);
-    if (g_st.afd < 0 || g_st.ifd < 0 || g_st.hfd < 0) {
-        AUDIO_FUNC_LOGE("SM8850 open audio devs failed afd=%{public}d ifd=%{public}d hfd=%{public}d errno=%{public}d",
-                        g_st.afd, g_st.ifd, g_st.hfd, errno);
+    if (Sm8850SpfAcquire(SPF_CLIENT_RENDER) < 0) {
         StopSpfLocked();
         return false;
     }
+    g_st.spfAcquired = true;
 
-    SendGprSync(APM_IID, APM_CMD_CLOSE_ALL, NULL, 0, false, 0, NULL, NULL);
-
-    struct dma_heap_allocation_data alloc;
-    memset(&alloc, 0, sizeof(alloc));
-    alloc.len = RING_BYTES;
-    alloc.fd_flags = O_RDWR | O_CLOEXEC;
-    if (ioctl(g_st.hfd, DMA_HEAP_IOCTL_ALLOC, &alloc) < 0) {
-        AUDIO_FUNC_LOGE("SM8850 DMA_HEAP_ALLOC failed errno=%{public}d", errno);
-        StopSpfLocked();
-        return false;
-    }
-    g_st.dmaBufFd = (int)alloc.fd;
-    g_st.ringVirt = (uint8_t *)mmap(NULL, RING_BYTES, PROT_READ | PROT_WRITE, MAP_SHARED, g_st.dmaBufFd, 0);
-    if (g_st.ringVirt == MAP_FAILED) {
-        g_st.ringVirt = NULL;
-        StopSpfLocked();
-        return false;
-    }
-    memset(g_st.ringVirt, 0, RING_BYTES);
-
-    if (ioctl(g_st.ifd, IOCTL_MAP_PHYS_ADDR, (unsigned long)g_st.dmaBufFd) < 0) {
-        AUDIO_FUNC_LOGE("SM8850 IOCTL_MAP_PHYS_ADDR failed errno=%{public}d", errno);
-        StopSpfLocked();
-        return false;
-    }
-
-    uint8_t mapReq[20];
-    uint8_t *p = mapReq;
-    Put16(&p, 3); Put16(&p, 1); Put32(&p, 0x4);
-    Put32(&p, (uint32_t)g_st.dmaBufFd); Put32(&p, 0); Put32(&p, RING_BYTES);
-    size_t rlen = sizeof(g_st.memHandle);
-    if (SendGprSync(APM_IID, APM_CMD_MEM_MAP, mapReq, sizeof(mapReq), false,
-                    APM_RSP_MEM_MAP, &g_st.memHandle, &rlen) < 0) {
+    if (Sm8850SpfAllocMapMem(SPF_CLIENT_RENDER, RING_BYTES,
+                             &g_st.dmaBufFd, &g_st.ringVirt, &g_st.memHandle) < 0) {
         StopSpfLocked();
         return false;
     }
 
     uint8_t clkReq[36];
     memset(clkReq, 0, sizeof(clkReq));
-    p = clkReq;
-    Put32(&p, PRM_IID); Put32(&p, 0x0800102C); Put32(&p, 20); Put32(&p, 0);
-    Put32(&p, 1); Put32(&p, 0x100); Put32(&p, 3072000); Put32(&p, 1); Put32(&p, 0);
-    uint8_t prmRsp[16]; rlen = sizeof(prmRsp);
-    if (SendGprSync(PRM_IID, PRM_CMD_REQ_HW_RSC, clkReq, sizeof(clkReq), true,
-                    PRM_RSP_REQ_HW_RSC, prmRsp, &rlen) < 0) {
+    uint8_t *p = clkReq;
+    SpfPut32(&p, PRM_IID); SpfPut32(&p, 0x0800102C); SpfPut32(&p, 20); SpfPut32(&p, 0);
+    SpfPut32(&p, 1); SpfPut32(&p, 0x100); SpfPut32(&p, 3072000); SpfPut32(&p, 1); SpfPut32(&p, 0);
+    uint8_t prmRsp[16];
+    size_t rlen = sizeof(prmRsp);
+    if (Sm8850SpfSendSync(SPF_CLIENT_RENDER, PRM_IID, PRM_CMD_REQ_HW_RSC, clkReq, sizeof(clkReq), true,
+                          PRM_RSP_REQ_HW_RSC, prmRsp, &rlen) < 0) {
         StopSpfLocked();
         return false;
     }
@@ -423,68 +249,73 @@ static bool StartSpfLocked(void)
     p = gbuf;
 
     uint8_t *s0 = p;
-    Put32(&p, APM_IID); Put32(&p, 0x08001001); Put32(&p, 96); Put32(&p, 0); Put32(&p, 2);
-    Put32(&p, SG1_ID); Put32(&p, 3);
-    Put32(&p, 0x0800100E); Put32(&p, 4); Put32(&p, 2);
-    Put32(&p, 0x0800100F); Put32(&p, 4); Put32(&p, 2);
-    Put32(&p, 0x08001010); Put32(&p, 4); Put32(&p, 1);
-    Put32(&p, SG2_ID); Put32(&p, 3);
-    Put32(&p, 0x0800100E); Put32(&p, 4); Put32(&p, 2);
-    Put32(&p, 0x0800100F); Put32(&p, 4); Put32(&p, 2);
-    Put32(&p, 0x08001010); Put32(&p, 4); Put32(&p, 1);
-    p = s0 + ALIGN8((size_t)(p - s0));
+    SpfPut32(&p, APM_IID); SpfPut32(&p, 0x08001001); SpfPut32(&p, 96); SpfPut32(&p, 0); SpfPut32(&p, 2);
+    SpfPut32(&p, SG1_ID); SpfPut32(&p, 3);
+    SpfPut32(&p, 0x0800100E); SpfPut32(&p, 4); SpfPut32(&p, 2);
+    SpfPut32(&p, 0x0800100F); SpfPut32(&p, 4); SpfPut32(&p, 2);
+    SpfPut32(&p, 0x08001010); SpfPut32(&p, 4); SpfPut32(&p, 1);
+    SpfPut32(&p, SG2_ID); SpfPut32(&p, 3);
+    SpfPut32(&p, 0x0800100E); SpfPut32(&p, 4); SpfPut32(&p, 2);
+    SpfPut32(&p, 0x0800100F); SpfPut32(&p, 4); SpfPut32(&p, 2);
+    SpfPut32(&p, 0x08001010); SpfPut32(&p, 4); SpfPut32(&p, 1);
+    p = s0 + SPF_ALIGN8((size_t)(p - s0));
 
     uint8_t *s1 = p;
-    Put32(&p, APM_IID); Put32(&p, 0x08001000); Put32(&p, 128); Put32(&p, 0); Put32(&p, 2);
-    Put32(&p, CONT1_ID); Put32(&p, 4);
-    Put32(&p, 0x08001011); Put32(&p, 8); Put32(&p, 1); Put32(&p, CONT_CAP_GC);
-    Put32(&p, 0x08001012); Put32(&p, 4); Put32(&p, 1);
-    Put32(&p, 0x08001013); Put32(&p, 4); Put32(&p, 16384);
-    Put32(&p, 0x08001014); Put32(&p, 4); Put32(&p, 2);
-    Put32(&p, CONT2_ID); Put32(&p, 4);
-    Put32(&p, 0x08001011); Put32(&p, 8); Put32(&p, 1); Put32(&p, CONT_CAP_GC);
-    Put32(&p, 0x08001012); Put32(&p, 4); Put32(&p, 4);
-    Put32(&p, 0x08001013); Put32(&p, 4); Put32(&p, 16384);
-    Put32(&p, 0x08001014); Put32(&p, 4); Put32(&p, 2);
-    p = s1 + ALIGN8((size_t)(p - s1));
+    SpfPut32(&p, APM_IID); SpfPut32(&p, 0x08001000); SpfPut32(&p, 128); SpfPut32(&p, 0); SpfPut32(&p, 2);
+    SpfPut32(&p, CONT1_ID); SpfPut32(&p, 4);
+    SpfPut32(&p, 0x08001011); SpfPut32(&p, 8); SpfPut32(&p, 1); SpfPut32(&p, CONT_CAP_GC);
+    SpfPut32(&p, 0x08001012); SpfPut32(&p, 4); SpfPut32(&p, 1);
+    SpfPut32(&p, 0x08001013); SpfPut32(&p, 4); SpfPut32(&p, 16384);
+    SpfPut32(&p, 0x08001014); SpfPut32(&p, 4); SpfPut32(&p, 2);
+    SpfPut32(&p, CONT2_ID); SpfPut32(&p, 4);
+    SpfPut32(&p, 0x08001011); SpfPut32(&p, 8); SpfPut32(&p, 1); SpfPut32(&p, CONT_CAP_GC);
+    SpfPut32(&p, 0x08001012); SpfPut32(&p, 4); SpfPut32(&p, 4);
+    SpfPut32(&p, 0x08001013); SpfPut32(&p, 4); SpfPut32(&p, 16384);
+    SpfPut32(&p, 0x08001014); SpfPut32(&p, 4); SpfPut32(&p, 2);
+    p = s1 + SPF_ALIGN8((size_t)(p - s1));
 
     uint8_t *s2 = p;
-    Put32(&p, APM_IID); Put32(&p, 0x08001002); Put32(&p, 48); Put32(&p, 0); Put32(&p, 2);
-    Put32(&p, SG1_ID); Put32(&p, CONT1_ID); Put32(&p, 1); Put32(&p, MOD_WR_SHMEM_EP); Put32(&p, SHMEM_IID);
-    Put32(&p, SG2_ID); Put32(&p, CONT2_ID); Put32(&p, 1); Put32(&p, MOD_I2S_SINK);    Put32(&p, I2S_IID);
-    p = s2 + ALIGN8((size_t)(p - s2));
+    SpfPut32(&p, APM_IID); SpfPut32(&p, 0x08001002); SpfPut32(&p, 48); SpfPut32(&p, 0); SpfPut32(&p, 2);
+    SpfPut32(&p, SG1_ID); SpfPut32(&p, CONT1_ID); SpfPut32(&p, 1); SpfPut32(&p, MOD_WR_SHMEM_EP); SpfPut32(&p, SHMEM_IID);
+    SpfPut32(&p, SG2_ID); SpfPut32(&p, CONT2_ID); SpfPut32(&p, 1); SpfPut32(&p, MOD_I2S_SINK);    SpfPut32(&p, I2S_IID);
+    p = s2 + SPF_ALIGN8((size_t)(p - s2));
 
     uint8_t *s3 = p;
-    Put32(&p, APM_IID); Put32(&p, 0x08001003); Put32(&p, 56); Put32(&p, 0); Put32(&p, 2);
-    Put32(&p, SHMEM_IID); Put32(&p, 1); Put32(&p, 0x08001015); Put32(&p, 8); Put32(&p, 0); Put32(&p, 1);
-    Put32(&p, I2S_IID);   Put32(&p, 1); Put32(&p, 0x08001015); Put32(&p, 8); Put32(&p, 1); Put32(&p, 0);
-    p = s3 + ALIGN8((size_t)(p - s3));
+    SpfPut32(&p, APM_IID); SpfPut32(&p, 0x08001003); SpfPut32(&p, 56); SpfPut32(&p, 0); SpfPut32(&p, 2);
+    SpfPut32(&p, SHMEM_IID); SpfPut32(&p, 1); SpfPut32(&p, 0x08001015); SpfPut32(&p, 8); SpfPut32(&p, 0); SpfPut32(&p, 1);
+    SpfPut32(&p, I2S_IID);   SpfPut32(&p, 1); SpfPut32(&p, 0x08001015); SpfPut32(&p, 8); SpfPut32(&p, 1); SpfPut32(&p, 0);
+    p = s3 + SPF_ALIGN8((size_t)(p - s3));
 
     uint8_t *s4 = p;
-    Put32(&p, APM_IID); Put32(&p, 0x08001004); Put32(&p, 24); Put32(&p, 0); Put32(&p, 1);
-    Put32(&p, SHMEM_IID); Put32(&p, 1); Put32(&p, I2S_IID); Put32(&p, 2);
-    p = s4 + ALIGN8((size_t)(p - s4));
+    SpfPut32(&p, APM_IID); SpfPut32(&p, 0x08001004); SpfPut32(&p, 24); SpfPut32(&p, 0); SpfPut32(&p, 1);
+    SpfPut32(&p, SHMEM_IID); SpfPut32(&p, 1); SpfPut32(&p, I2S_IID); SpfPut32(&p, 2);
+    p = s4 + SPF_ALIGN8((size_t)(p - s4));
 
-    if (SendGprSync(APM_IID, APM_CMD_GRAPH_OPEN, gbuf, (uint32_t)(p - gbuf), true, 0, NULL, NULL) < 0) {
-        StopSpfLocked();
-        return false;
+    uint32_t gbufLen = (uint32_t)(p - gbuf);
+    if (Sm8850SpfSendSync(SPF_CLIENT_RENDER, APM_IID, APM_CMD_GRAPH_OPEN, gbuf, gbufLen, true, 0, NULL, NULL) < 0) {
+        CloseRenderSubgraphsLocked();
+        if (Sm8850SpfSendSync(SPF_CLIENT_RENDER, APM_IID, APM_CMD_GRAPH_OPEN, gbuf, gbufLen, true, 0, NULL, NULL) < 0) {
+            StopSpfLocked();
+            return false;
+        }
     }
 
     uint8_t icfg[128];
     memset(icfg, 0, sizeof(icfg));
     p = icfg;
     uint8_t *c0 = p;
-    Put32(&p, I2S_IID); Put32(&p, 0x08001019); Put32(&p, 16); Put32(&p, 0);
-    Put32(&p, 0); Put32(&p, 0); Put16(&p, 2); Put16(&p, 1);
-    p = c0 + ALIGN8((size_t)(p - c0));
+    SpfPut32(&p, I2S_IID); SpfPut32(&p, 0x08001019); SpfPut32(&p, 16); SpfPut32(&p, 0);
+    SpfPut32(&p, 0); SpfPut32(&p, 0); SpfPut16(&p, 2); SpfPut16(&p, 1);
+    p = c0 + SPF_ALIGN8((size_t)(p - c0));
     uint8_t *c1 = p;
-    Put32(&p, I2S_IID); Put32(&p, 0x08001017); Put32(&p, 16); Put32(&p, 0);
-    Put32(&p, 48000); Put16(&p, 32); Put16(&p, 2); Put32(&p, 1);
-    p = c1 + ALIGN8((size_t)(p - c1));
+    SpfPut32(&p, I2S_IID); SpfPut32(&p, 0x08001017); SpfPut32(&p, 16); SpfPut32(&p, 0);
+    SpfPut32(&p, 48000); SpfPut16(&p, 32); SpfPut16(&p, 2); SpfPut32(&p, 1);
+    p = c1 + SPF_ALIGN8((size_t)(p - c1));
     uint8_t *c2 = p;
-    Put32(&p, I2S_IID); Put32(&p, 0x08001018); Put32(&p, 8); Put32(&p, 0); Put32(&p, 1);
-    p = c2 + ALIGN8((size_t)(p - c2));
-    if (SendGprSync(APM_IID, APM_CMD_SET_CFG, icfg, (uint32_t)(p - icfg), true, 0, NULL, NULL) < 0) {
+    SpfPut32(&p, I2S_IID); SpfPut32(&p, 0x08001018); SpfPut32(&p, 8); SpfPut32(&p, 0); SpfPut32(&p, 1);
+    p = c2 + SPF_ALIGN8((size_t)(p - c2));
+    if (Sm8850SpfSendSync(SPF_CLIENT_RENDER, APM_IID, APM_CMD_SET_CFG, icfg, (uint32_t)(p - icfg),
+                          true, 0, NULL, NULL) < 0) {
         StopSpfLocked();
         return false;
     }
@@ -492,12 +323,13 @@ static bool StartSpfLocked(void)
     uint8_t scfg[64];
     memset(scfg, 0, sizeof(scfg));
     p = scfg;
-    Put32(&p, SHMEM_IID); Put32(&p, 0x0800100C); Put32(&p, 32); Put32(&p, 0);
-    Put32(&p, 1); Put32(&p, 0x09001000); Put32(&p, 20);
-    Put32(&p, 48000); Put16(&p, 32); Put16(&p, 1); Put16(&p, 32); Put16(&p, 31); Put16(&p, 1); Put16(&p, 2);
+    SpfPut32(&p, SHMEM_IID); SpfPut32(&p, 0x0800100C); SpfPut32(&p, 32); SpfPut32(&p, 0);
+    SpfPut32(&p, 1); SpfPut32(&p, 0x09001000); SpfPut32(&p, 20);
+    SpfPut32(&p, 48000); SpfPut16(&p, 32); SpfPut16(&p, 1); SpfPut16(&p, 32); SpfPut16(&p, 31); SpfPut16(&p, 1); SpfPut16(&p, 2);
     *p++ = 1; *p++ = 2;
-    p = scfg + ALIGN8((size_t)(p - scfg));
-    if (SendGprSync(SHMEM_IID, APM_CMD_SET_CFG, scfg, (uint32_t)(p - scfg), true, 0, NULL, NULL) < 0) {
+    p = scfg + SPF_ALIGN8((size_t)(p - scfg));
+    if (Sm8850SpfSendSync(SPF_CLIENT_RENDER, SHMEM_IID, APM_CMD_SET_CFG, scfg, (uint32_t)(p - scfg),
+                          true, 0, NULL, NULL) < 0) {
         StopSpfLocked();
         return false;
     }
@@ -505,10 +337,10 @@ static bool StartSpfLocked(void)
     uint8_t mgmt[32];
     memset(mgmt, 0, sizeof(mgmt));
     p = mgmt;
-    Put32(&p, APM_IID); Put32(&p, 0x08001005); Put32(&p, 16); Put32(&p, 0);
-    Put32(&p, 2); Put32(&p, SG1_ID); Put32(&p, SG2_ID);
-    if (SendGprSync(APM_IID, APM_CMD_GRAPH_PREPARE, mgmt, 32, true, 0, NULL, NULL) < 0 ||
-        SendGprSync(APM_IID, APM_CMD_GRAPH_START, mgmt, 32, true, 0, NULL, NULL) < 0) {
+    SpfPut32(&p, APM_IID); SpfPut32(&p, 0x08001005); SpfPut32(&p, 16); SpfPut32(&p, 0);
+    SpfPut32(&p, 2); SpfPut32(&p, SG1_ID); SpfPut32(&p, SG2_ID);
+    if (Sm8850SpfSendSync(SPF_CLIENT_RENDER, APM_IID, APM_CMD_GRAPH_PREPARE, mgmt, 32, true, 0, NULL, NULL) < 0 ||
+        Sm8850SpfSendSync(SPF_CLIENT_RENDER, APM_IID, APM_CMD_GRAPH_START, mgmt, 32, true, 0, NULL, NULL) < 0) {
         StopSpfLocked();
         return false;
     }
@@ -522,23 +354,23 @@ static bool StartSpfLocked(void)
 
 static bool QueueSlotLocked(uint32_t slotIdx, uint32_t bytes)
 {
-    uint8_t pkt[sizeof(struct GprHdr) + 44];
+    uint8_t pkt[sizeof(struct SpfGprHdr) + 44];
     memset(pkt, 0, sizeof(pkt));
-    struct GprHdr *h = (struct GprHdr *)pkt;
-    h->header = (((uint32_t)sizeof(struct GprHdr) / 4u) << 4) | ((uint32_t)sizeof(pkt) << 8);
+    struct SpfGprHdr *h = (struct SpfGprHdr *)pkt;
+    h->header = (((uint32_t)sizeof(struct SpfGprHdr) / 4u) << 4) | ((uint32_t)sizeof(pkt) << 8);
     h->dstDomainId = GPR_DOMAIN_ADSP;
     h->srcDomainId = GPR_DOMAIN_APPS;
-    h->srcPort = SRC_PORT;
+    h->srcPort = SPF_RENDER_SRC_PORT;
     h->dstPort = SHMEM_IID;
     h->token = g_st.nextTok++;
     h->opcode = DATA_CMD_WR_BUF_V2;
-    uint8_t *p = pkt + sizeof(struct GprHdr);
-    Put32(&p, slotIdx * PERIOD_BYTES);
-    Put32(&p, 0);
-    Put32(&p, g_st.memHandle);
-    Put32(&p, bytes);
+    uint8_t *p = pkt + sizeof(struct SpfGprHdr);
+    SpfPut32(&p, slotIdx * PERIOD_BYTES);
+    SpfPut32(&p, 0);
+    SpfPut32(&p, g_st.memHandle);
+    SpfPut32(&p, bytes);
 
-    if (write(g_st.afd, pkt, sizeof(pkt)) < 0) {
+    if (Sm8850SpfWriteRaw(pkt, sizeof(pkt)) < 0) {
         return false;
     }
     g_st.inFlight++;
@@ -670,7 +502,7 @@ int32_t AudioGetAllCardInfo(struct AudioAdapterDescriptor **descs, int32_t *sndC
     (*descs)[0].ports[2].dir = PORT_OUT_IN;
     (*descs)[0].ports[2].portId = 0;
     (*descs)[0].ports[2].portName = strdup("AIOP");
-    AUDIO_FUNC_LOGI("SM8850 AudioGetAllCardInfo returned primary (6x TFA9866 SPF)");
+    AUDIO_FUNC_LOGI("SM8850 AudioGetAllCardInfo returned primary (6x TFA9866 SPF shared bus)");
     return HDF_SUCCESS;
 }
 
@@ -798,10 +630,6 @@ int32_t AudioInterfaceLibModeRender(
 
         case AUDIODRV_CTL_IOCTL_CHANNEL_MODE_READ:
             handleData->frameRenderMode.mode = g_st.chMode;
-            break;
-
-        case AUDIO_DRV_PCM_IOCTL_MMAP_POSITION:
-            handleData->frameRenderMode.frames = g_st.totalFrames;
             break;
 
         default:
