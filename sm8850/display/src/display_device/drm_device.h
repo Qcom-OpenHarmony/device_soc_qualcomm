@@ -76,6 +76,7 @@ public:
     std::shared_ptr<DrmEncoder> GetDrmEncoderFromId(uint32_t id);
     std::shared_ptr<DrmConnector> GetDrmConnectorFromId(uint32_t id);
     std::shared_ptr<DrmCrtc> GetDrmCrtcFromId(uint32_t id);
+    uint32_t GetTotalDisplayCount() const { return mTotalDisplayCount; }
     void CreateCrtc(drmModeCrtcPtr c);
     std::unordered_map<uint32_t, std::shared_ptr<HdiDisplay>> DiscoveryDisplay() override;
     int32_t Init() override;
@@ -87,6 +88,7 @@ public:
 private:
     FdPtr mDrmFd;
     int mMinor = 0;
+    uint32_t mTotalDisplayCount = 1;
     void FindAllCrtc(const drmModeResPtr &drmRes);
     void FindAllEncoder(const drmModeResPtr &drmRes);
     void FindAllConnector(const drmModeResPtr &drmRes);

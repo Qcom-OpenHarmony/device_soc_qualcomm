@@ -15,6 +15,7 @@
  */
 
 #include "drm_device.h"
+#include <algorithm>
 #include <string>
 #include <cerrno>
 #include <fcntl.h>
@@ -337,6 +338,10 @@ std::shared_ptr<DrmConnector> DrmDevice::GetDrmConnectorFromId(uint32_t id)
 
 std::shared_ptr<DrmCrtc> DrmDevice::GetDrmCrtcFromId(uint32_t id)
 {
+    auto iter = mCrtcs.find(id);
+    if (iter != mCrtcs.end()) {
+        return iter->second;
+    }
     return nullptr;
 }
 
@@ -354,24 +359,66 @@ std::vector<std::shared_ptr<DrmPlane>> DrmDevice::GetDrmPlane(uint32_t pipe, uin
 
 std::vector<std::shared_ptr<DrmPlane>> DrmDevice::GetDrmPipePlane(uint32_t pipe)
 {
-    std::vector<std::shared_ptr<DrmPlane>> planes;
+    std::vector<std::shared_ptr<DrmPlane>> simplePlanes;
+    std::vector<std::shared_ptr<DrmPlane>> fullPlanes;
     for (const auto &plane : mPlanes) {
-        if (plane->IsIdle() && ((1 << pipe) & plane->GetPossibleCrtcs())) {
-            planes.push_back(plane);
+        if (!plane->IsClaimedByOther(pipe) && ((1U << pipe) & plane->GetPossibleCrtcs())) {
+            if (plane->isSimpleLayer()) {
+                simplePlanes.push_back(plane);
+            } else {
+                fullPlanes.push_back(plane);
+            }
         }
     }
-    DISPLAY_LOGD("the pipe%{public}d planes count %{public}zd", pipe, planes.size());
+
+    // Partition planes evenly across displays (keeping even counts so split pairs stay intact)
+    // so DSI-1 and external DP-1 never share, unbind, or blank each other's hardware planes.
+    uint32_t numDisplays = (mTotalDisplayCount > 0) ? mTotalDisplayCount : 1;
+    // At HdiDrmComposition::Init() time, mCrtc->BindToDisplay() hasn't run yet, so estimate
+    // how many displays still need planes from total displays minus already-bound CRTCs.
+    uint32_t boundCrtcs = 0;
+    for (const auto &kv : mCrtcs) {
+        if (!kv.second->CanBind()) {
+            boundCrtcs++;
+        }
+    }
+    uint32_t shareDiv = (numDisplays > boundCrtcs) ? (numDisplays - boundCrtcs) : 1;
+
+    auto pickEvenShare = [shareDiv](std::vector<std::shared_ptr<DrmPlane>> &src) -> std::vector<std::shared_ptr<DrmPlane>> {
+        size_t take = src.size() / shareDiv;
+        if (shareDiv > 1 && take >= 2 && (take % 2) != 0) {
+            take--;
+        }
+        if (take == 0 && !src.empty()) {
+            take = std::min<size_t>(2, src.size());
+        }
+        std::vector<std::shared_ptr<DrmPlane>> out;
+        for (size_t i = 0; i < take && i < src.size(); i++) {
+            out.push_back(src[i]);
+        }
+        return out;
+    };
+
+    std::vector<std::shared_ptr<DrmPlane>> planes;
+    auto pickedSimple = pickEvenShare(simplePlanes);
+    auto pickedFull = pickEvenShare(fullPlanes);
+    planes.insert(planes.end(), pickedSimple.begin(), pickedSimple.end());
+    planes.insert(planes.end(), pickedFull.begin(), pickedFull.end());
+    for (auto &plane : planes) {
+        plane->ClaimForPipe(pipe);
+    }
+    DISPLAY_LOGI("pipe%{public}u claimed %{public}zd planes (simple=%{public}zd full=%{public}zd shareDiv=%{public}u)",
+        pipe, planes.size(), pickedSimple.size(), pickedFull.size(), shareDiv);
     return planes;
 }
 
 bool DrmDevice::HandleHotplug(std::shared_ptr<HdiDisplay> display)
 {
-    auto connector = display->GetConnector();
-    if (connector != nullptr && connector->HandleHotplug(mEncoders, mCrtcs, mPlanes) == true) {
-        connector->Init(*this);
-        return true;
+    if (display == nullptr) {
+        return false;
     }
-    return false;
+    auto drmDisplay = std::static_pointer_cast<DrmDisplay>(display);
+    return drmDisplay->HandleHotplug();
 }
 
 std::unordered_map<uint32_t, std::shared_ptr<HdiDisplay>> DrmDevice::DiscoveryDisplay()
@@ -387,9 +434,24 @@ std::unordered_map<uint32_t, std::shared_ptr<HdiDisplay>> DrmDevice::DiscoveryDi
     FindAllConnector(res);
     FindAllPlane();
     DISPLAY_LOGD();
-    // travel all connector
+
+    // Sort connectors so built-in MIPI (DSI-1) is always initialized first (gets CRTC 0 and display 0),
+    // followed by external DisplayPort/HDMI connectors.
+    std::vector<std::shared_ptr<DrmConnector>> orderedConnectors;
     for (auto &connectorPair : mConnectors) {
-        auto connector = connectorPair.second;
+        orderedConnectors.push_back(connectorPair.second);
+    }
+    std::sort(orderedConnectors.begin(), orderedConnectors.end(),
+        [](const std::shared_ptr<DrmConnector> &a, const std::shared_ptr<DrmConnector> &b) {
+            bool aMipi = (a->GetType() == DISP_INTF_MIPI);
+            bool bMipi = (b->GetType() == DISP_INTF_MIPI);
+            if (aMipi != bMipi) return aMipi;
+            return a->GetId() < b->GetId();
+        });
+    mTotalDisplayCount = static_cast<uint32_t>(orderedConnectors.size());
+
+    // travel all connector
+    for (auto &connector : orderedConnectors) {
         uint32_t crtcId = 0;
         int32_t ret = connector->PickIdleCrtcId(mEncoders, mCrtcs, crtcId);
         if (ret != DISPLAY_SUCCESS) {
@@ -412,7 +474,7 @@ std::unordered_map<uint32_t, std::shared_ptr<HdiDisplay>> DrmDevice::DiscoveryDi
             mDisplays.emplace(dispId, std::move(display));
         }
     }
-    DISPLAY_LOGD("card%{public}d find display size %{public}zd", GetMinor(), mDisplays.size());
+    DISPLAY_LOGI("card%{public}d find display size %{public}zd", GetMinor(), mDisplays.size());
     return mDisplays;
 }
 

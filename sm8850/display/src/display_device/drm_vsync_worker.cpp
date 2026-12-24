@@ -15,6 +15,7 @@
 
 #include "drm_vsync_worker.h"
 #include <chrono>
+#include <unistd.h>
 #include "display_log.h"
 #include "drm_device.h"
 
@@ -102,6 +103,8 @@ void DrmVsyncWorker::WorkThread()
         uint64_t time = WaitNextVBlank(seq, cb->GetPipe());
         if (time != 0) {
             cb->Vsync(seq, time);
+        } else {
+            usleep(16000);
         }
     }
 }

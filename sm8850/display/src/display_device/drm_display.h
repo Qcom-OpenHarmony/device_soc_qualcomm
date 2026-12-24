@@ -44,6 +44,7 @@ public:
     int32_t GetDisplayBacklight(uint32_t *value) override;
     int32_t SetDisplayBacklight(uint32_t value) override;
     int32_t ChosePreferenceMode();
+    bool HandleHotplug();
     int32_t RegDisplayVBlankCallback(VBlankCallback cb, void *data) override;
     int32_t WaitForVBlank(uint64_t *ns) override;
     bool IsConnected() override;
@@ -63,6 +64,7 @@ private:
     std::shared_ptr<DrmDevice> mDrmDevice;
     std::shared_ptr<DrmConnector> mConnector;
     std::shared_ptr<DrmCrtc> mCrtc;
+    std::unique_ptr<DrmVsyncWorker> mVsyncWorker;
     DispPowerStatus mPowerStatus = POWER_STATUS_ON;
     uint32_t mSavedBacklight = 192;
 };

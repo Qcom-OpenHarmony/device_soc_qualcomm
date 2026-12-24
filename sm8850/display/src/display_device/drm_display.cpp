@@ -66,10 +66,26 @@ int32_t DrmDisplay::Init()
     DISPLAY_CHK_RETURN((ret != DISPLAY_SUCCESS), DISPLAY_FAILURE, DISPLAY_LOGE("bind crtc failed"));
 
     if (mConnector->IsConnected()) {
+        // If connector was previously attached to a different CRTC (e.g. before composer_host restart),
+        // record it as stale so the first atomic modeset cleanly disables it when switching to mCrtc.
+        uint32_t encId = mConnector->GetEncoderId();
+        if (encId != 0) {
+            drmModeEncoderPtr enc = drmModeGetEncoder(mDrmDevice->GetDrmFd(), encId);
+            if (enc != nullptr) {
+                if (enc->crtc_id != 0 && enc->crtc_id != mCrtc->GetId()) {
+                    HdiDrmComposition *drmComp = static_cast<HdiDrmComposition *>(mComposer->GetPostCompostion());
+                    drmComp->SetStaleCrtcId(enc->crtc_id);
+                    DISPLAY_LOGI("Display %{public}u clearing stale CRTC %{public}u -> bound CRTC %{public}u",
+                        mId, enc->crtc_id, mCrtc->GetId());
+                }
+                drmModeFreeEncoder(enc);
+            }
+        }
         ret = ChosePreferenceMode();
         DISPLAY_CHK_RETURN((ret != DISPLAY_SUCCESS), DISPLAY_FAILURE, DISPLAY_LOGE("choose preference mode failed"));
     }
-    DISPLAY_LOGI("Display %{public}d Create Success", mId);
+    DISPLAY_LOGI("Display %{public}d (connector=%{public}u crtc=%{public}u pipe=%{public}u) Create Success",
+        mId, mConnector->GetId(), mCrtc->GetId(), mCrtc->GetPipe());
     return DISPLAY_SUCCESS;
 }
 
@@ -109,19 +125,22 @@ int32_t DrmDisplay::GetDisplayPowerStatus(DispPowerStatus *status)
 
 int32_t DrmDisplay::SetDisplayPowerStatus(DispPowerStatus status)
 {
-    DISPLAY_LOGI("SetDisplayPowerStatus power state %{public}u -> %{public}u", mPowerStatus, status);
+    DISPLAY_LOGI("SetDisplayPowerStatus disp=%{public}u power state %{public}u -> %{public}u",
+        mId, mPowerStatus, status);
     if (status == mPowerStatus) {
         return DISPLAY_SUCCESS;
     }
-    if (status == POWER_STATUS_OFF || status == POWER_STATUS_SUSPEND || status == POWER_STATUS_STANDBY) {
-        uint32_t cur = 0;
-        if (mConnector->GetBrightness(cur) == DISPLAY_SUCCESS && cur > 0) {
-            mSavedBacklight = cur;
+    if (mConnector->GetType() == DISP_INTF_MIPI) {
+        if (status == POWER_STATUS_OFF || status == POWER_STATUS_SUSPEND || status == POWER_STATUS_STANDBY) {
+            uint32_t cur = 0;
+            if (mConnector->GetBrightness(cur) == DISPLAY_SUCCESS && cur > 0) {
+                mSavedBacklight = cur;
+            }
+            mConnector->SetBrightness(0);
+        } else if (status == POWER_STATUS_ON) {
+            uint32_t restore = (mSavedBacklight > 0) ? mSavedBacklight : 128;
+            mConnector->SetBrightness(restore);
         }
-        mConnector->SetBrightness(0);
-    } else if (status == POWER_STATUS_ON) {
-        uint32_t restore = (mSavedBacklight > 0) ? mSavedBacklight : 128;
-        mConnector->SetBrightness(restore);
     }
     mPowerStatus = status;
     return DISPLAY_SUCCESS;
@@ -227,13 +246,21 @@ int32_t DrmDisplay::PushFirstFrame()
     hdiImpl->Unmap(*buffer);
     DISPLAY_CHK_RETURN((ret != DISPLAY_SUCCESS), DISPLAY_FAILURE, DISPLAY_LOGE("can not alloc memory"));
     mClientLayer->SetLayerBuffer(buffer, -1);
+    IRect rect = {0, 0, static_cast<int32_t>(info.width), static_cast<int32_t>(info.height)};
+    mClientLayer->SetLayerRegion(&rect);
+    mClientLayer->SetLayerCrop(&rect);
     mClientLayer->SetLayerZorder(1);
 
     std::vector<HdiLayer *> layers;
     HdiDrmComposition *drmComp = static_cast<HdiDrmComposition *>(mComposer->GetPostCompostion());
-    drmComp->SetLayers(layers, *mClientLayer);
-    drmComp->Apply(true);
-    return DISPLAY_SUCCESS;
+    ret = drmComp->SetLayers(layers, *mClientLayer);
+    DISPLAY_CHK_RETURN((ret != DISPLAY_SUCCESS), DISPLAY_FAILURE,
+        DISPLAY_LOGE("PushFirstFrame SetLayers failed disp=%{public}u", mId));
+    ret = drmComp->Apply(true);
+    DISPLAY_LOGI("PushFirstFrame disp=%{public}u %{public}dx%{public}d@%{public}uHz ret=%{public}d",
+        mId, mode.GetModeInfoPtr()->hdisplay, mode.GetModeInfoPtr()->vdisplay,
+        mode.GetModeInfoPtr()->vrefresh, ret);
+    return ret;
 }
 
 int32_t DrmDisplay::ChosePreferenceMode()
@@ -246,24 +273,88 @@ int32_t DrmDisplay::ChosePreferenceMode()
         DISPLAY_CHK_RETURN((num == 0) && (ret != DISPLAY_SUCCESS), DISPLAY_FAILURE, DISPLAY_LOGE("can not get modes"));
         modeId = 0;
     }
+
+    // For external DP/HDMI monitors, probe preferred-resolution modes from highest refresh rate down
+    // using DRM_MODE_ATOMIC_TEST_ONLY so high-refresh monitors (e.g. 2560x1440@235Hz/165Hz/144Hz)
+    // automatically bring up at the highest rate supported by SM8850 SDE and the DP link.
+    if (mConnector->GetType() != DISP_INTF_MIPI) {
+        HdiDrmComposition *drmComp = static_cast<HdiDrmComposition *>(mComposer->GetPostCompostion());
+        auto candidates = mConnector->GetCandidateModeIdsForPreferredRes();
+        for (int32_t candId : candidates) {
+            if (drmComp->TestMode(candId)) {
+                modeId = candId;
+                break;
+            }
+        }
+        DrmMode chosen;
+        if (mConnector->GetModeFromId(modeId, chosen) == DISPLAY_SUCCESS && chosen.GetModeInfoPtr() != nullptr) {
+            DISPLAY_LOGI("External disp=%{public}u chose modeId=%{public}d (%{public}dx%{public}d@%{public}uHz)",
+                mId, modeId, chosen.GetModeInfoPtr()->hdisplay, chosen.GetModeInfoPtr()->vdisplay,
+                chosen.GetModeInfoPtr()->vrefresh);
+        }
+    }
+
     ret = SetDisplayMode(modeId);
     // Push first frame to the drm, for that the vblank must init all the componet.
     DISPLAY_CHK_RETURN((ret != DISPLAY_SUCCESS), DISPLAY_FAILURE, DISPLAY_LOGE("set display mode failed"));
     return PushFirstFrame();
 }
 
+bool DrmDisplay::HandleHotplug()
+{
+    bool plugIn = false;
+    uint32_t staleCrtcId = 0;
+    if (!mConnector->RefreshFromDrm(plugIn, staleCrtcId)) {
+        return false;
+    }
+
+    mConnector->Init(*mDrmDevice);
+    HdiDrmComposition *drmComp = static_cast<HdiDrmComposition *>(mComposer->GetPostCompostion());
+    if (plugIn) {
+        if (staleCrtcId != 0 && staleCrtcId != mCrtc->GetId()) {
+            drmComp->SetStaleCrtcId(staleCrtcId);
+        }
+        int32_t ret = ChosePreferenceMode();
+        if (ret != DISPLAY_SUCCESS) {
+            DISPLAY_LOGE("Hotplug CONNECTED disp=%{public}u ChosePreferenceMode failed ret=%{public}d", mId, ret);
+            return false;
+        }
+        mPowerStatus = POWER_STATUS_ON;
+        DISPLAY_LOGI("Hotplug CONNECTED disp=%{public}u activeMode=%{public}d ready",
+            mId, mCrtc->GetActiveModeId());
+        return true;
+    } else {
+        if (mVsyncWorker != nullptr) {
+            mVsyncWorker->EnableVsync(false);
+        }
+        drmComp->DisableDisplay();
+        mCrtc->SetActivieMode(INVALID_MODE_ID);
+        mCrtc->ClearModeSet();
+        mPowerStatus = POWER_STATUS_OFF;
+        DISPLAY_LOGI("Hotplug DISCONNECTED disp=%{public}u cleaned up", mId);
+        return true;
+    }
+}
+
 int32_t DrmDisplay::RegDisplayVBlankCallback(VBlankCallback cb, void *data)
 {
-    (void)data;
+    if (!mVsyncWorker) {
+        mVsyncWorker = std::make_unique<DrmVsyncWorker>(mDrmDevice->GetDrmFd());
+        mVsyncWorker->Init();
+    }
     std::shared_ptr<VsyncCallBack> vsyncCb = std::make_shared<VsyncCallBack>(cb, data, mCrtc->GetPipe());
-    mDrmDevice->GetVsyncWorker().ReqesterVBlankCb(vsyncCb);
+    mVsyncWorker->ReqesterVBlankCb(vsyncCb);
     return DISPLAY_SUCCESS;
 }
 
 int32_t DrmDisplay::SetDisplayVsyncEnabled(bool enabled)
 {
-    DISPLAY_LOGD("enable %{public}d", enabled);
-    mDrmDevice->GetVsyncWorker().EnableVsync(enabled);
+    DISPLAY_LOGD("disp=%{public}u enable %{public}d", mId, enabled);
+    if (!mVsyncWorker) {
+        mVsyncWorker = std::make_unique<DrmVsyncWorker>(mDrmDevice->GetDrmFd());
+        mVsyncWorker->Init();
+    }
+    mVsyncWorker->EnableVsync(enabled);
     return DISPLAY_SUCCESS;
 }
 

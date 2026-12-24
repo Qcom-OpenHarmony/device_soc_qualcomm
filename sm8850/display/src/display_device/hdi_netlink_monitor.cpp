@@ -50,7 +50,7 @@ static int ThreadInit()
 {
     int ret;
     int fd = -1;
-    const int32_t bufferSize = 1024;
+    const int32_t bufferSize = 256 * 1024;
     struct sockaddr_nl snl;
 
     bzero(&snl, sizeof(struct sockaddr_nl));
@@ -99,7 +99,7 @@ static void ParseUeventMessage(const char *buf, uint32_t len)
 
 void HdiNetLinkMonitor::MonitorThread()
 {
-    constexpr int BUFFER_SIZE = 2048; /* buffer for the variables */
+    constexpr int BUFFER_SIZE = 4096; /* buffer for the variables */
     int len;
     int fd = -1;
 
@@ -108,12 +108,17 @@ void HdiNetLinkMonitor::MonitorThread()
     mScoketFd = fd;
     while (mRunning) {
         char buf[BUFFER_SIZE] = { 0 };
-        len = read(fd, &buf, sizeof(buf));
+        len = read(fd, &buf, sizeof(buf) - 1);
         if (len < 0) {
-            DISPLAY_LOGE("read uevent message fail");
+            if (errno == EINTR || errno == ENOBUFS || errno == EAGAIN) {
+                DISPLAY_LOGW("read uevent transient error errno=%{public}d, continuing", errno);
+                continue;
+            }
+            DISPLAY_LOGE("read uevent message fail errno=%{public}d", errno);
             break;
         }
-        ParseUeventMessage(buf, len);
+        buf[len] = '\0';
+        ParseUeventMessage(buf, static_cast<uint32_t>(len));
     }
 }
 } // DISPLAY

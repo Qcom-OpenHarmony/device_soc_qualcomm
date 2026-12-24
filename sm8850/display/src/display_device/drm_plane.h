@@ -147,6 +147,18 @@ public:
     {
         return (mPipe == 0);
     }
+    void ClaimForPipe(uint32_t pipe)
+    {
+        mOwnerPipe = pipe;
+    }
+    bool IsClaimedByOther(uint32_t pipe) const
+    {
+        return (mOwnerPipe != UINT32_MAX && mOwnerPipe != pipe);
+    }
+    uint32_t GetOwnerPipe() const
+    {
+        return mOwnerPipe;
+    }
     uint32_t GetCrtcId()
     {
         return mCrtcId;
@@ -272,6 +284,7 @@ private:
     uint32_t mPropLayerSplitId = 0;
 
     uint32_t mPipe = 0;
+    uint32_t mOwnerPipe = UINT32_MAX;
     uint32_t mType = 0;
     std::vector<uint32_t> mFormats;
 private:

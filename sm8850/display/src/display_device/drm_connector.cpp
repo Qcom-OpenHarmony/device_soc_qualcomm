@@ -15,6 +15,7 @@
  */
 
 #include "drm_connector.h"
+#include <algorithm>
 #include <xf86drm.h>
 #include <xf86drmMode.h>
 #include <cinttypes>
@@ -89,6 +90,55 @@ void DrmConnector::InitModes(drmModeConnector c)
         mPreferenceId, bestVrefresh, mModes.size());
 }
 
+std::vector<int32_t> DrmConnector::GetCandidateModeIdsForPreferredRes() const
+{
+    std::vector<int32_t> candidates;
+    if (mModes.empty()) {
+        return candidates;
+    }
+
+    uint32_t targetW = 0;
+    uint32_t targetH = 0;
+    auto prefIt = mModes.find(mPreferenceId);
+    if (prefIt != mModes.end()) {
+        DrmMode m = prefIt->second;
+        if (m.GetModeInfoPtr() != nullptr) {
+            targetW = m.GetModeInfoPtr()->hdisplay;
+            targetH = m.GetModeInfoPtr()->vdisplay;
+        }
+    }
+
+    struct ModeCand {
+        int32_t id;
+        uint32_t vrefresh;
+        uint32_t clock;
+        bool preferred;
+    };
+    std::vector<ModeCand> list;
+    for (const auto &kv : mModes) {
+        DrmMode m = kv.second;
+        const drmModeModeInfo *mi = m.GetModeInfoPtr();
+        if (mi == nullptr) continue;
+        if (targetW > 0 && targetH > 0 && (mi->hdisplay != targetW || mi->vdisplay != targetH)) {
+            continue;
+        }
+        list.push_back({ kv.first, mi->vrefresh, mi->clock, (mi->type & DRM_MODE_TYPE_PREFERRED) != 0 });
+    }
+    std::sort(list.begin(), list.end(), [](const ModeCand &a, const ModeCand &b) {
+        if (a.vrefresh != b.vrefresh) return a.vrefresh > b.vrefresh;
+        if (a.preferred != b.preferred) return a.preferred;
+        return a.clock < b.clock;
+    });
+    for (const auto &c : list) {
+        candidates.push_back(c.id);
+    }
+    if (mPreferenceId != INVALID_MODE_ID &&
+        std::find(candidates.begin(), candidates.end(), mPreferenceId) == candidates.end()) {
+        candidates.push_back(mPreferenceId);
+    }
+    return candidates;
+}
+
 int32_t DrmConnector::Init(DrmDevice &drmDevice)
 {
     int32_t ret;
@@ -132,6 +182,10 @@ int32_t DrmConnector::GetBrightness(uint32_t& level)
 
 int32_t DrmConnector::SetBrightness(uint32_t level)
 {
+    if (mType != DISP_INTF_MIPI) {
+        mBrightnessLevel = level;
+        return DISPLAY_SUCCESS;
+    }
     static int32_t brFd = -1;
     static uint32_t maxBr = 8191;
     char buffer[16] = {0};
@@ -302,6 +356,53 @@ std::shared_ptr<DrmCrtc> DrmConnector::UpdateCrtcId(IdMapPtr<DrmEncoder> &encode
         encoder->SetCrtcId(0);
     }
     return crtc;
+}
+
+bool DrmConnector::RefreshFromDrm(bool &plugIn, uint32_t &staleCrtcId)
+{
+    staleCrtcId = 0;
+    int drmFd = mDrmFdPtr->GetFd();
+    drmModeConnectorPtr c = drmModeGetConnector(drmFd, mId);
+    DISPLAY_CHK_RETURN((c == nullptr), false, DISPLAY_LOGE("can not get connector %{public}u", mId));
+
+    if (mConnectState == c->connection) {
+        DISPLAY_LOGD("connector %{public}u connect state unchanged (%{public}d)", mId, mConnectState);
+        drmModeFreeConnector(c);
+        return false;
+    }
+
+    plugIn = (c->connection == DRM_MODE_CONNECTED);
+    mConnectState = c->connection;
+    mPhyWidth = c->mmWidth;
+    mPhyHeight = c->mmHeight;
+
+    if (c->encoder_id != 0) {
+        drmModeEncoderPtr enc = drmModeGetEncoder(drmFd, c->encoder_id);
+        if (enc != nullptr) {
+            staleCrtcId = enc->crtc_id;
+            drmModeFreeEncoder(enc);
+        }
+    }
+
+    if (plugIn) {
+        if (c->encoder_id != 0) {
+            mEncoderId = c->encoder_id;
+        } else if (c->count_encoders > 0) {
+            mEncoderId = c->encoders[0];
+        }
+        InitModes(*c);
+        DISPLAY_LOGI("connector %{public}u (%{public}s) CONNECTED phy=%{public}ux%{public}u mm modes=%{public}zu staleCrtc=%{public}u",
+            mId, mName.c_str(), mPhyWidth, mPhyHeight, mModes.size(), staleCrtcId);
+    } else {
+        mEncoderId = 0;
+        mModes.clear();
+        mPreferenceId = INVALID_MODE_ID;
+        DISPLAY_LOGI("connector %{public}u (%{public}s) DISCONNECTED staleCrtc=%{public}u",
+            mId, mName.c_str(), staleCrtcId);
+    }
+
+    drmModeFreeConnector(c);
+    return true;
 }
 
 bool DrmConnector::HandleHotplug(IdMapPtr<DrmEncoder> &encoders, IdMapPtr<DrmCrtc> &crtcs, std::vector<std::shared_ptr<DrmPlane>> planes)

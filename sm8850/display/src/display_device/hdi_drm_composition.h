@@ -55,6 +55,9 @@ public:
     int32_t SetLayers(std::vector<HdiLayer *> &layers, HdiLayer &clientLayer) override;
     int32_t Apply(bool modeSet) override;
     int32_t UpdateMode(drmModeAtomicReqPtr pset, std::unique_ptr<DrmModeBlock> &modeBlock);
+    bool TestMode(int32_t modeId);
+    int32_t DisableDisplay();
+    void SetStaleCrtcId(uint32_t crtcId) { mStaleCrtcId = crtcId; }
 
 private:
     int32_t ApplyPlane(HdiDrmLayer &layer, HdiLayer &hlayer, DrmPlane &drmPlane, drmModeAtomicReqPtr pset);
@@ -76,6 +79,7 @@ private:
     int mDisplayWidth = 1920;
     int mDisplayHeight = 1080;
     int32_t mPrevOutFence = -1;
+    uint32_t mStaleCrtcId = 0;
     std::unique_ptr<DrmModeBlock> mActiveModeBlock;
     static const int MAX_RESTART_COUNT = 8;
 private:

@@ -54,11 +54,7 @@ int32_t HdiDrmComposition::Init()
     for (uint32_t i = 0; i < planes.size(); i++) {
         mPlanes.push_back(planes[i]);
         planes[i]->setIndex(i);
-        if (i < 4) {
-            planes[i]->setMaster(true);
-        } else {
-            planes[i]->setMaster(false);
-        }
+        planes[i]->setMaster(true);
     }
 
     struct {
@@ -469,7 +465,7 @@ int32_t HdiDrmComposition::SetLayers(std::vector<HdiLayer*>& layers, HdiLayer& c
 
     bool debugFallback = std::atoi(OHOS::system::GetParameter("ohos.debug.gpu_comp", "0").c_str());
 
-    if (debugFallback) {
+    if (debugFallback || layers.empty()) {
         ResetCompResource();
         goto fallbackClientCompostion;
     }
@@ -924,6 +920,82 @@ int32_t HdiDrmComposition::FindPlaneAndApply(drmModeAtomicReqPtr pset)
     return DISPLAY_SUCCESS;
 }
 
+int32_t HdiDrmComposition::DisableDisplay()
+{
+    int drmFd = mDrmDevice->GetDrmFd();
+    drmModeAtomicReqPtr pset = drmModeAtomicAlloc();
+    DISPLAY_CHK_RETURN((pset == nullptr), DISPLAY_NULL_PTR,
+        DISPLAY_LOGE("DisableDisplay atomic alloc failed errno %{public}d", errno));
+    AtomicReqPtr atomicReqPtr(pset);
+
+    for (auto &drmPlane : mPlanes) {
+        drmPlane->UnBindPipe();
+        drmModeAtomicAddProperty(pset, drmPlane->GetId(), drmPlane->GetPropCrtcId(), 0);
+        drmModeAtomicAddProperty(pset, drmPlane->GetId(), drmPlane->GetPropFbId(), 0);
+    }
+    drmModeAtomicAddProperty(pset, mConnector->GetId(), mConnector->GetPropCrtcId(), 0);
+    drmModeAtomicAddProperty(pset, mCrtc->GetId(), mCrtc->GetActivePropId(), 0);
+    drmModeAtomicAddProperty(pset, mCrtc->GetId(), mCrtc->GetModePropId(), 0);
+
+    if (mPrevOutFence >= 0) {
+        sync_wait(mPrevOutFence, 50);
+        close(mPrevOutFence);
+        mPrevOutFence = -1;
+    }
+
+    int ret = drmModeAtomicCommit(drmFd, pset, DRM_MODE_ATOMIC_ALLOW_MODESET, nullptr);
+    if (ret != 0) {
+        DISPLAY_LOGW("DisableDisplay crtc=%{public}u commit ret=%{public}d errno=%{public}d",
+            mCrtc->GetId(), ret, errno);
+    }
+    mActiveModeBlock.reset();
+    mComposerLayerPlaneMap.clear();
+    return (ret == 0) ? DISPLAY_SUCCESS : DISPLAY_FAILURE;
+}
+
+bool HdiDrmComposition::TestMode(int32_t modeId)
+{
+    int drmFd = mDrmDevice->GetDrmFd();
+    auto modeBlock = mConnector->GetModeBlockFromId(modeId);
+    if (modeBlock == nullptr || modeBlock->GetBlockId() == DRM_INVALID_ID) {
+        return false;
+    }
+
+    drmModeAtomicReqPtr pset = drmModeAtomicAlloc();
+    if (pset == nullptr) {
+        return false;
+    }
+    AtomicReqPtr atomicReqPtr(pset);
+
+    if (mStaleCrtcId != 0 && mStaleCrtcId != mCrtc->GetId()) {
+        auto staleCrtc = mDrmDevice->GetDrmCrtcFromId(mStaleCrtcId);
+        if (staleCrtc != nullptr) {
+            drmModeAtomicAddProperty(pset, staleCrtc->GetId(), staleCrtc->GetActivePropId(), 0);
+            drmModeAtomicAddProperty(pset, staleCrtc->GetId(), staleCrtc->GetModePropId(), 0);
+        }
+    }
+
+    drmModeAtomicAddProperty(pset, mConnector->GetId(), mConnector->GetPropCrtcId(), mCrtc->GetId());
+    drmModeAtomicAddProperty(pset, mCrtc->GetId(), mCrtc->GetActivePropId(), 1);
+    drmModeAtomicAddProperty(pset, mCrtc->GetId(), mCrtc->GetModePropId(), modeBlock->GetBlockId());
+    uint32_t maxBpcProp = mConnector->GetPropMaxBpcId();
+    if (maxBpcProp != DRM_INVALID_ID) {
+        constexpr uint64_t SDR_BPC = 8;
+        drmModeAtomicAddProperty(pset, mConnector->GetId(), maxBpcProp, SDR_BPC);
+    }
+
+    int ret = drmModeAtomicCommit(drmFd, pset,
+        DRM_MODE_ATOMIC_TEST_ONLY | DRM_MODE_ATOMIC_ALLOW_MODESET, nullptr);
+    DrmMode mode;
+    if (mConnector->GetModeFromId(modeId, mode) == DISPLAY_SUCCESS && mode.GetModeInfoPtr() != nullptr) {
+        DISPLAY_LOGI("TestMode conn=%{public}u crtc=%{public}u modeId=%{public}d (%{public}dx%{public}d@%{public}uHz) -> %{public}s (errno=%{public}d)",
+            mConnector->GetId(), mCrtc->GetId(), modeId,
+            mode.GetModeInfoPtr()->hdisplay, mode.GetModeInfoPtr()->vdisplay,
+            mode.GetModeInfoPtr()->vrefresh, (ret == 0) ? "OK" : "FAIL", (ret == 0) ? 0 : errno);
+    }
+    return (ret == 0);
+}
+
 int32_t HdiDrmComposition::Apply(bool modeSet)
 {
     int32_t crtcOutFence = -1;
@@ -943,6 +1015,14 @@ int32_t HdiDrmComposition::Apply(bool modeSet)
     if (crtcModeChanged) {
         ret = UpdateMode(atomicReqPtr.Get(), pendingModeBlock);
         DISPLAY_CHK_RETURN((ret != DISPLAY_SUCCESS), DISPLAY_FAILURE, DISPLAY_LOGE("update mode failed"));
+    }
+
+    if (needModeSet && mStaleCrtcId != 0 && mStaleCrtcId != mCrtc->GetId()) {
+        auto staleCrtc = mDrmDevice->GetDrmCrtcFromId(mStaleCrtcId);
+        if (staleCrtc != nullptr) {
+            drmModeAtomicAddProperty(atomicReqPtr.Get(), staleCrtc->GetId(), staleCrtc->GetActivePropId(), 0);
+            drmModeAtomicAddProperty(atomicReqPtr.Get(), staleCrtc->GetId(), staleCrtc->GetModePropId(), 0);
+        }
     }
 
     // set the outFence property (kernel DRM expects s32 __user *)
@@ -996,10 +1076,13 @@ int32_t HdiDrmComposition::Apply(bool modeSet)
             }
             ret = drmModeAtomicCommit(drmFd, atomicReqPtr.Get(), DRM_MODE_ATOMIC_ALLOW_MODESET, nullptr);
         }
-        if (ret == 0 && crtcModeChanged) {
-            mCrtc->ClearModeSet();
-            if (pendingModeBlock != nullptr) {
-                mActiveModeBlock = std::move(pendingModeBlock);
+        if (ret == 0) {
+            mStaleCrtcId = 0;
+            if (crtcModeChanged) {
+                mCrtc->ClearModeSet();
+                if (pendingModeBlock != nullptr) {
+                    mActiveModeBlock = std::move(pendingModeBlock);
+                }
             }
         }
     } else {

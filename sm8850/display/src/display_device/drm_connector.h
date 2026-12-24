@@ -77,6 +77,11 @@ public:
     {
         return mEncoderId;
     }
+    InterfaceType GetType() const
+    {
+        return mType;
+    }
+    std::vector<int32_t> GetCandidateModeIdsForPreferredRes() const;
     void SetEncoderId(uint32_t id)
     {
         mEncoderId = id;
@@ -113,6 +118,7 @@ public:
     }
     int32_t SetDpmsState(uint64_t dmps);
     bool IsConnected();
+    bool RefreshFromDrm(bool &plugIn, uint32_t &staleCrtcId);
     bool HandleHotplug(IdMapPtr<DrmEncoder> &encoders, IdMapPtr<DrmCrtc> &crtcs, std::vector<std::shared_ptr<DrmPlane>> planes);
     std::shared_ptr<DrmCrtc> UpdateCrtcId(IdMapPtr<DrmEncoder> &encoders, IdMapPtr<DrmCrtc> &crtcs,
         bool plugIn, drmModeConnectorPtr c, int *crtc_id);

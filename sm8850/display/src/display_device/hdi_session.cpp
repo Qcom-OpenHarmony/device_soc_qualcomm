@@ -41,25 +41,33 @@ HdiSession &HdiSession::GetInstance()
 
 static uint32_t GetPrimaryDisplayId(const std::map<uint32_t, std::shared_ptr<HdiDisplay>> &hdiDisplays)
 {
-    const char* STR_DEFAULT_PRIMARY_ID = "1";
+    std::string overrideId = OHOS::system::GetParameter("ohos.debug.primary", "");
+    if (!overrideId.empty()) {
+        uint32_t primaryId = static_cast<uint32_t>(std::atoi(overrideId.c_str()));
+        auto iter = hdiDisplays.find(primaryId);
+        if (iter != hdiDisplays.end() && iter->second->IsConnected()) {
+            return iter->second->GetId();
+        }
+    }
 
-    int primaryId = std::atoi(OHOS::system::GetParameter("ohos.debug.primary", STR_DEFAULT_PRIMARY_ID).c_str());
-    auto iter = hdiDisplays.find(primaryId);
-    if (iter != hdiDisplays.end()) {
-        auto display = iter->second.get();
-        if (display->IsConnected()) {
+    // Always prefer the built-in MIPI (DSI) panel as primary display 0 even when
+    // an external DP monitor is already plugged in at boot.
+    for (const auto &displayMap : hdiDisplays) {
+        auto display = displayMap.second;
+        auto conn = display->GetConnector();
+        if (display->IsConnected() && conn != nullptr && conn->GetType() == DISP_INTF_MIPI) {
             return display->GetId();
         }
     }
 
-    for (auto displayMap : hdiDisplays) {
+    for (const auto &displayMap : hdiDisplays) {
         auto display = displayMap.second;
         if (display->IsConnected()) {
             return display->GetId();
         }
     }
 
-    return (uint32_t)(std::atoi(STR_DEFAULT_PRIMARY_ID));
+    return 0;
 }
 
 static void SwapDisplayId(std::map<uint32_t, std::shared_ptr<HdiDisplay>> &hdiDisplays, int left, int right)
