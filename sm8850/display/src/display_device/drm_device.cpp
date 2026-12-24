@@ -279,6 +279,13 @@ void DrmDevice::FindAllConnector(const drmModeResPtr &res)
             DISPLAY_LOGE("can not get connector mode %{public}d", i);
             continue;
         }
+        if (connector->connector_type == DRM_MODE_CONNECTOR_VIRTUAL ||
+            connector->connector_type == DRM_MODE_CONNECTOR_WRITEBACK) {
+            DISPLAY_LOGI("skip virtual/writeback connector id=%{public}u type=%{public}u",
+                connector->connector_id, connector->connector_type);
+            drmModeFreeConnector(connector);
+            continue;
+        }
         std::shared_ptr<DrmConnector> drmConnector = std::make_shared<DrmConnector>(*connector, mDrmFd);
         ret = drmConnector->Init(*this);
         drmModeFreeConnector(connector);
