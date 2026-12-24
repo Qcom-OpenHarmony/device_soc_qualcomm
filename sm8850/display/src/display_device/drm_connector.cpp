@@ -286,10 +286,11 @@ std::shared_ptr<DrmCrtc> DrmConnector::UpdateCrtcId(IdMapPtr<DrmEncoder> &encode
 
     for (auto crtcIter = crtcs.begin(); crtcIter != crtcs.end(); ++crtcIter) {
         auto &posCrts = crtcIter->second;
-        if (possibleCrtcs == (1<<posCrts->GetPipe())) {
+        if ((1U << posCrts->GetPipe()) & static_cast<uint32_t>(possibleCrtcs)) {
             DISPLAY_LOGD("find crtc id %{public}d, pipe %{public}d", posCrts->GetId(), posCrts->GetPipe());
             crtc = posCrts;
             *crtc_id = posCrts->GetId();
+            break;
         }
     }
     if (plugIn) {
