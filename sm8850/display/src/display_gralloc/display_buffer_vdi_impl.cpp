@@ -40,37 +40,55 @@ DisplayBufferVdiImpl::DisplayBufferVdiImpl()
 DisplayBufferVdiImpl::~DisplayBufferVdiImpl()
 {
     DISPLAY_LOGD();
-    AllocatorManager::GetInstance().DeInit();
+    // Do NOT call AllocatorManager::GetInstance().DeInit() here: AllocatorManager is a
+    // process-wide singleton shared across all DisplayBufferVdiImpl instances (including
+    // transient ones such as DrmDisplay::PushFirstFrame()). Destroying it here causes
+    // NULL-pointer dereference SIGSEGV in subsequent FreeMem/AllocMem calls.
 }
 
 int32_t DisplayBufferVdiImpl::AllocMem(const AllocInfo& info, BufferHandle*& handle) const
 {
-    return AllocatorManager::GetInstance().GetAllocator(info.usage)->AllocMem(info, &handle);
+    Allocator *alloc = AllocatorManager::GetInstance().GetAllocator(info.usage);
+    DISPLAY_CHK_RETURN((alloc == nullptr), DISPLAY_FAILURE, DISPLAY_LOGE("allocator is null"));
+    return alloc->AllocMem(info, &handle);
 }
 
 void DisplayBufferVdiImpl::FreeMem(const BufferHandle& handle) const
 {
-    AllocatorManager::GetInstance().GetAllocator(handle.usage)->FreeMem(const_cast<BufferHandle *>(&handle));
+    Allocator *alloc = AllocatorManager::GetInstance().GetAllocator(handle.usage);
+    if (alloc == nullptr) {
+        DISPLAY_LOGE("allocator is null in FreeMem");
+        return;
+    }
+    alloc->FreeMem(const_cast<BufferHandle *>(&handle));
 }
 
 void* DisplayBufferVdiImpl::Mmap(const BufferHandle& handle) const
 {
-    return AllocatorManager::GetInstance().GetAllocator(handle.usage)->Mmap(const_cast<BufferHandle &>(handle));
+    Allocator *alloc = AllocatorManager::GetInstance().GetAllocator(handle.usage);
+    DISPLAY_CHK_RETURN((alloc == nullptr), nullptr, DISPLAY_LOGE("allocator is null"));
+    return alloc->Mmap(const_cast<BufferHandle &>(handle));
 }
 
 int32_t DisplayBufferVdiImpl::Unmap(const BufferHandle& handle) const
 {
-    return AllocatorManager::GetInstance().GetAllocator(handle.usage)->Unmap(const_cast<BufferHandle &>(handle));
+    Allocator *alloc = AllocatorManager::GetInstance().GetAllocator(handle.usage);
+    DISPLAY_CHK_RETURN((alloc == nullptr), DISPLAY_FAILURE, DISPLAY_LOGE("allocator is null"));
+    return alloc->Unmap(const_cast<BufferHandle &>(handle));
 }
 
 int32_t DisplayBufferVdiImpl::FlushCache(const BufferHandle& handle) const
 {
-    return AllocatorManager::GetInstance().GetAllocator(handle.usage)->FlushCache(const_cast<BufferHandle &>(handle));
+    Allocator *alloc = AllocatorManager::GetInstance().GetAllocator(handle.usage);
+    DISPLAY_CHK_RETURN((alloc == nullptr), DISPLAY_FAILURE, DISPLAY_LOGE("allocator is null"));
+    return alloc->FlushCache(const_cast<BufferHandle &>(handle));
 }
 
 int32_t DisplayBufferVdiImpl::InvalidateCache(const BufferHandle& handle) const
 {
-    return AllocatorManager::GetInstance().GetAllocator(handle.usage)->InvalidateCache(const_cast<BufferHandle &>(handle));
+    Allocator *alloc = AllocatorManager::GetInstance().GetAllocator(handle.usage);
+    DISPLAY_CHK_RETURN((alloc == nullptr), DISPLAY_FAILURE, DISPLAY_LOGE("allocator is null"));
+    return alloc->InvalidateCache(const_cast<BufferHandle &>(handle));
 }
 
 int32_t DisplayBufferVdiImpl::IsSupportedAlloc(const std::vector<VerifyAllocInfo>& infos,

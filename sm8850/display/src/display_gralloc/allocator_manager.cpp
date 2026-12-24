@@ -19,9 +19,9 @@ namespace HDI {
 namespace DISPLAY {
 int32_t AllocatorManager::Init()
 {
+    std::lock_guard<std::mutex> lock(mutex_);
     DISPLAY_LOGD("AllocatorManager::Init");
-    if (init_) {
-        DISPLAY_LOGW("allocator has initialized");
+    if (init_ && allocator_ != nullptr) {
         return DISPLAY_SUCCESS;
     }
     std::shared_ptr<Allocator> dmaBufferallocator = std::make_shared<DmaBufferHeapAllocator>();
@@ -38,6 +38,7 @@ int32_t AllocatorManager::Init()
 
 int32_t AllocatorManager::DeInit()
 {
+    std::lock_guard<std::mutex> lock(mutex_);
     DISPLAY_LOGD();
     init_ = false;
     allocator_.reset();
@@ -46,7 +47,15 @@ int32_t AllocatorManager::DeInit()
 
 Allocator* AllocatorManager::GetAllocator(uint64_t usage)
 {
+    std::lock_guard<std::mutex> lock(mutex_);
     DISPLAY_LOGD();
+    if (!init_ || allocator_ == nullptr) {
+        std::shared_ptr<Allocator> dmaBufferallocator = std::make_shared<DmaBufferHeapAllocator>();
+        if (dmaBufferallocator->Init() == DISPLAY_SUCCESS) {
+            allocator_ = dmaBufferallocator;
+            init_ = true;
+        }
+    }
     return allocator_.get();
 }
 }  // namespace DISPLAY

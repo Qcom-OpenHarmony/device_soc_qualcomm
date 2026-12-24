@@ -15,6 +15,7 @@
 #ifndef ALLOCATOR_MANAGER_H
 #define ALLOCATOR_MANAGER_H
 #include <memory>
+#include <mutex>
 #include "allocator.h"
 namespace OHOS {
 namespace HDI {
@@ -31,6 +32,7 @@ public:
     Allocator* GetAllocator(uint64_t usage);
 
 private:
+    std::mutex mutex_;
     bool init_ = false;
     std::shared_ptr<Allocator> frameBufferAllocator_ = nullptr;
     std::shared_ptr<Allocator> allocator_ = nullptr;
