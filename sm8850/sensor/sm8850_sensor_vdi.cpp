@@ -55,7 +55,7 @@ constexpr uint32_t SNS_STD_SENSOR_MSGID_CONFIG = 513;
 constexpr uint32_t SNS_STD_SENSOR_MSGID_ON_CHANGE_CONFIG = 514;
 constexpr uint32_t SNS_STD_SENSOR_MSGID_EVENT = 1025;
 constexpr uint32_t SNS_PROXIMITY_MSGID_EVENT = 769;
-constexpr uint32_t SNS_HALL_MSGID_EVENT = 768;
+constexpr uint32_t SNS_HALL_MSGID_EVENT = 770;
 
 enum class EventKind {
     VEC3,        // 3 floats (accel, gyro, mag)
@@ -101,7 +101,7 @@ const SensorDesc g_sensorTable[] = {
     },
     {
         SENSOR_TYPE_AMBIENT_LIGHT, "STK36C01 Ambient Light", "Sensortek", "ambient_light",
-        65535.0f, 1.0f, 0.15f, 0LL, 0LL, true, EventKind::LIGHT1, false
+        65535.0f, 0.1f, 0.15f, 0LL, 0LL, true, EventKind::LIGHT1, false
     },
     {
         SENSOR_TYPE_PROXIMITY, "STK36C01 Proximity", "Sensortek", "proximity",
@@ -691,10 +691,9 @@ private:
             return;
         }
 
-        if (desc.kind == EventKind::HALL1 && (emid == SNS_HALL_MSGID_EVENT || emid == SNS_STD_SENSOR_MSGID_EVENT)) {
+        if (desc.kind == EventKind::HALL1 && emid == SNS_HALL_MSGID_EVENT) {
+            // sns_hall_event (mid=770): field 1 (varint enum: 0=FAR/OPEN, 1=NEAR/CLOSED)
             uint64_t hallState = 0;
-            float fval = 0.0f;
-            bool gotFloat = false;
             size_t sp = 0;
             while (sp < el) {
                 uint64_t st = PbDecodeVarint(sb, el, sp);
@@ -702,15 +701,11 @@ private:
                 int wt = static_cast<int>(st & 7);
                 if (fn == 1 && wt == 0) {
                     hallState = PbDecodeVarint(sb, el, sp);
-                } else if (fn == 1 && wt == 5 && sp + 4 <= el) {
-                    std::memcpy(&fval, sb + sp, 4);
-                    sp += 4;
-                    gotFloat = true;
                 } else {
                     PbSkipField(sb, el, sp, wt);
                 }
             }
-            float out = gotFloat ? fval : static_cast<float>(hallState != 0 ? 1.0f : 0.0f);
+            float out = (hallState != 0) ? 1.0f : 0.0f;
             ReportFloats(desc, &out, 1);
             return;
         }
@@ -801,8 +796,13 @@ private:
                 break;
             case EventKind::LIGHT1:
                 if (nv >= 1) {
-                    float lux = raw[0] < 0.0f ? 0.0f : raw[0];
-                    ReportFloats(desc, &lux, 1);
+                    // AmbientLightData expects 3 floats: {intensity, colorTemperature, infraredLuminance}
+                    float out[3] = {
+                        raw[0] < 0.0f ? 0.0f : raw[0],
+                        0.0f,
+                        0.0f,
+                    };
+                    ReportFloats(desc, out, 3);
                 }
                 break;
             default:
