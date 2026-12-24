@@ -1405,8 +1405,9 @@ static std::vector<uint8_t> BuildCameraAbilityVec(bool isFront, const Sm8850Came
     uint8_t connType = OHOS_CAMERA_CONNECTION_TYPE_BUILTIN;
     meta->addEntry(OHOS_ABILITY_CAMERA_CONNECTION_TYPE, &connType, 1);
 
-    // OnePlus Pad 3 Pro sensors are natively mounted landscape right-side-up (0 deg)
-    int32_t orientation = 0;
+    // Standard OHOS sensor orientation: rear = 90 deg, front = 270 deg
+    // Matches CameraApp GetPreviewRotation(270) in landscape -> 0 deg (GRAPHIC_ROTATE_NONE / GRAPHIC_FLIP_H)
+    int32_t orientation = isFront ? 270 : 90;
     meta->addEntry(OHOS_SENSOR_ORIENTATION, &orientation, 1);
 
     int32_t basicCfg[] = {
