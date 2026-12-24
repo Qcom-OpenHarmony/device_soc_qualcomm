@@ -96,6 +96,7 @@ int32_t DrmDisplay::SetDisplayMode(uint32_t modeId)
 {
     DISPLAY_CHK_RETURN((!mConnector->HasMode(static_cast<int32_t>(modeId))), DISPLAY_PARAM_ERR,
         DISPLAY_LOGE("invalid mode id %{public}u", modeId));
+    DISPLAY_LOGI("SetDisplayMode: modeId=%{public}u", modeId);
     return mCrtc->SetActivieMode(static_cast<int32_t>(modeId));
 }
 
