@@ -922,6 +922,7 @@ int32_t HdiDrmComposition::FindPlaneAndApply(drmModeAtomicReqPtr pset)
 
 int32_t HdiDrmComposition::DisableDisplay()
 {
+    mDisplayOff = true;
     int drmFd = mDrmDevice->GetDrmFd();
     drmModeAtomicReqPtr pset = drmModeAtomicAlloc();
     DISPLAY_CHK_RETURN((pset == nullptr), DISPLAY_NULL_PTR,
@@ -951,6 +952,51 @@ int32_t HdiDrmComposition::DisableDisplay()
     mActiveModeBlock.reset();
     mComposerLayerPlaneMap.clear();
     return (ret == 0) ? DISPLAY_SUCCESS : DISPLAY_FAILURE;
+}
+
+int32_t HdiDrmComposition::SetPowerActive(bool active)
+{
+    if (!active) {
+        int32_t ret = DisableDisplay();
+        DISPLAY_LOGI("SetPowerActive(OFF) conn=%{public}u crtc=%{public}u ret=%{public}d",
+            mConnector->GetId(), mCrtc->GetId(), ret);
+        return ret;
+    }
+
+    mDisplayOff = false;
+    int drmFd = mDrmDevice->GetDrmFd();
+    int32_t activeModeId = mCrtc->GetActiveModeId();
+    auto modeBlock = mConnector->GetModeBlockFromId(activeModeId);
+    if (modeBlock == nullptr || modeBlock->GetBlockId() == DRM_INVALID_ID) {
+        DISPLAY_LOGE("SetPowerActive(ON) cannot get mode block for modeId=%{public}d", activeModeId);
+        return DISPLAY_FAILURE;
+    }
+
+    drmModeAtomicReqPtr pset = drmModeAtomicAlloc();
+    DISPLAY_CHK_RETURN((pset == nullptr), DISPLAY_NULL_PTR,
+        DISPLAY_LOGE("SetPowerActive(ON) atomic alloc failed errno %{public}d", errno));
+    AtomicReqPtr atomicReqPtr(pset);
+
+    drmModeAtomicAddProperty(pset, mConnector->GetId(), mConnector->GetPropCrtcId(), mCrtc->GetId());
+    drmModeAtomicAddProperty(pset, mCrtc->GetId(), mCrtc->GetActivePropId(), 1);
+    drmModeAtomicAddProperty(pset, mCrtc->GetId(), mCrtc->GetModePropId(), modeBlock->GetBlockId());
+    uint32_t maxBpcProp = mConnector->GetPropMaxBpcId();
+    if (maxBpcProp != DRM_INVALID_ID) {
+        constexpr uint64_t SDR_BPC = 8;
+        drmModeAtomicAddProperty(pset, mConnector->GetId(), maxBpcProp, SDR_BPC);
+    }
+
+    int ret = drmModeAtomicCommit(drmFd, pset, DRM_MODE_ATOMIC_ALLOW_MODESET, nullptr);
+    if (ret != 0) {
+        DISPLAY_LOGW("SetPowerActive(ON) conn=%{public}u crtc=%{public}u commit ret=%{public}d errno=%{public}d",
+            mConnector->GetId(), mCrtc->GetId(), ret, errno);
+        return DISPLAY_FAILURE;
+    }
+    mActiveModeBlock = std::move(modeBlock);
+    mCrtc->ClearModeSet();
+    DISPLAY_LOGI("SetPowerActive(ON) conn=%{public}u crtc=%{public}u modeId=%{public}d OK",
+        mConnector->GetId(), mCrtc->GetId(), activeModeId);
+    return DISPLAY_SUCCESS;
 }
 
 bool HdiDrmComposition::TestMode(int32_t modeId)
@@ -998,6 +1044,18 @@ bool HdiDrmComposition::TestMode(int32_t modeId)
 
 int32_t HdiDrmComposition::Apply(bool modeSet)
 {
+    if (mDisplayOff) {
+        if (mClientLayer != nullptr) {
+            mClientLayer->SetReleaseFence(-1);
+        }
+        for (auto &layerMap : mComposerLayerPlaneMap) {
+            HdiLayer *layer = layerMap.first;
+            if (layer != nullptr && layer != mClientLayer) {
+                layer->SetReleaseFence(-1);
+            }
+        }
+        return DISPLAY_SUCCESS;
+    }
     int32_t crtcOutFence = -1;
     int ret = 0;
     std::unique_ptr<DrmModeBlock> pendingModeBlock;

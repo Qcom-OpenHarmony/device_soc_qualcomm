@@ -239,7 +239,7 @@ bool QrtrLookupService(int fd, uint32_t svc, uint32_t &outNode, uint32_t &outPor
 
 bool SendQmiSnsReq(int fd, const struct sockaddr_qrtr &dst, uint16_t txn,
                    uint64_t suidLo, uint64_t suidHi, uint32_t msgId,
-                   const uint8_t *payload, size_t plen)
+                   const uint8_t *payload, size_t plen, bool wakeup = false)
 {
     uint8_t suidBuf[24];
     size_t sl = 0;
@@ -250,8 +250,11 @@ bool SendQmiSnsReq(int fd, const struct sockaddr_qrtr &dst, uint16_t txn,
     std::memcpy(suidBuf + sl, &suidHi, 8);
     sl += 8;
 
-    // susp_config { client_proc_type = APSS (1), delivery_type = WAKEUP (0) }
-    const uint8_t sc[4] = { 0x08, 0x01, 0x10, 0x00 };
+    // susp_config { client_proc_type = APSS (1), delivery_type = WAKEUP (0) | NO_WAKEUP (1) }
+    // Only true wakeup sensors (e.g. magnetic cover HALL) should request SNS_CLIENT_DELIVERY_WAKEUP;
+    // continuous non-wakeup sensors (accel/gyro/mag/light/fusion) must use NO_WAKEUP so ADSP SEE
+    // stops firing smp2p_sleepstate wakeup interrupts that abort Linux S3 deep sleep.
+    const uint8_t sc[4] = { 0x08, 0x01, 0x10, static_cast<uint8_t>(wakeup ? 0x00 : 0x01) };
 
     uint8_t stdReq[160];
     size_t rl = 0;
@@ -630,15 +633,16 @@ public:
 private:
     bool SendRateConfig(ActiveStream &st, const SensorDesc &desc)
     {
+        const bool wakeup = (desc.kind == EventKind::HALL1);
         if (desc.onChange) {
             return SendQmiSnsReq(st.fd, st.dst, st.txn++, st.suidLo, st.suidHi,
-                                 SNS_STD_SENSOR_MSGID_ON_CHANGE_CONFIG, nullptr, 0);
+                                 SNS_STD_SENSOR_MSGID_ON_CHANGE_CONFIG, nullptr, 0, wakeup);
         }
         uint8_t cfg[5];
         cfg[0] = (1U << 3) | 5U;
         std::memcpy(cfg + 1, &st.sampleRateHz, 4);
         return SendQmiSnsReq(st.fd, st.dst, st.txn++, st.suidLo, st.suidHi,
-                             SNS_STD_SENSOR_MSGID_CONFIG, cfg, sizeof(cfg));
+                             SNS_STD_SENSOR_MSGID_CONFIG, cfg, sizeof(cfg), wakeup);
     }
 
     void ReportFloats(const SensorDesc &desc, const float *vals, size_t count)

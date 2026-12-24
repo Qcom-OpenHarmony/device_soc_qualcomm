@@ -57,6 +57,8 @@ public:
     int32_t UpdateMode(drmModeAtomicReqPtr pset, std::unique_ptr<DrmModeBlock> &modeBlock);
     bool TestMode(int32_t modeId);
     int32_t DisableDisplay();
+    int32_t SetPowerActive(bool active);
+    void SetDisplayOff(bool off) { mDisplayOff = off; }
     void SetStaleCrtcId(uint32_t crtcId) { mStaleCrtcId = crtcId; }
 
 private:
@@ -80,6 +82,7 @@ private:
     int mDisplayHeight = 1080;
     int32_t mPrevOutFence = -1;
     uint32_t mStaleCrtcId = 0;
+    bool mDisplayOff = false;
     std::unique_ptr<DrmModeBlock> mActiveModeBlock;
     static const int MAX_RESTART_COUNT = 8;
 private:

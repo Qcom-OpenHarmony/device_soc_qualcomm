@@ -66,6 +66,7 @@ private:
     std::shared_ptr<DrmCrtc> mCrtc;
     std::unique_ptr<DrmVsyncWorker> mVsyncWorker;
     DispPowerStatus mPowerStatus = POWER_STATUS_ON;
+    bool mVsyncEnabled = false;
     uint32_t mSavedBacklight = 192;
 };
 } // namespace OHOS

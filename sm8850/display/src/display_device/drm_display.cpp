@@ -130,18 +130,48 @@ int32_t DrmDisplay::SetDisplayPowerStatus(DispPowerStatus status)
     if (status == mPowerStatus) {
         return DISPLAY_SUCCESS;
     }
-    if (mConnector->GetType() == DISP_INTF_MIPI) {
-        if (status == POWER_STATUS_OFF || status == POWER_STATUS_SUSPEND || status == POWER_STATUS_STANDBY) {
+    bool turningOff = (status == POWER_STATUS_OFF || status == POWER_STATUS_SUSPEND || status == POWER_STATUS_STANDBY);
+    bool wasOff = (mPowerStatus == POWER_STATUS_OFF || mPowerStatus == POWER_STATUS_SUSPEND ||
+        mPowerStatus == POWER_STATUS_STANDBY);
+    HdiDrmComposition *drmComp = static_cast<HdiDrmComposition *>(mComposer->GetPostCompostion());
+
+    if (turningOff && !wasOff) {
+        if (mConnector->GetType() == DISP_INTF_MIPI) {
             uint32_t cur = 0;
             if (mConnector->GetBrightness(cur) == DISPLAY_SUCCESS && cur > 0) {
                 mSavedBacklight = cur;
             }
             mConnector->SetBrightness(0);
-        } else if (status == POWER_STATUS_ON) {
+        }
+        if (mVsyncWorker != nullptr) {
+            mVsyncWorker->EnableVsync(false);
+        }
+        if (mConnector->IsConnected() && drmComp != nullptr) {
+            drmComp->SetPowerActive(false);
+        }
+        mPowerStatus = status;
+        return DISPLAY_SUCCESS;
+    }
+
+    if (status == POWER_STATUS_ON && wasOff) {
+        mPowerStatus = status;
+        if (mConnector->IsConnected() && drmComp != nullptr) {
+            if (drmComp->SetPowerActive(true) != DISPLAY_SUCCESS) {
+                DISPLAY_LOGW("SetPowerActive(ON) failed on disp=%{public}u, falling back to PushFirstFrame", mId);
+                mCrtc->SetActivieMode(mCrtc->GetActiveModeId());
+                PushFirstFrame();
+            }
+        }
+        if (mConnector->GetType() == DISP_INTF_MIPI) {
             uint32_t restore = (mSavedBacklight > 0) ? mSavedBacklight : 128;
             mConnector->SetBrightness(restore);
         }
+        if (mVsyncWorker != nullptr && mVsyncEnabled) {
+            mVsyncWorker->EnableVsync(true);
+        }
+        return DISPLAY_SUCCESS;
     }
+
     mPowerStatus = status;
     return DISPLAY_SUCCESS;
 }
@@ -253,6 +283,7 @@ int32_t DrmDisplay::PushFirstFrame()
 
     std::vector<HdiLayer *> layers;
     HdiDrmComposition *drmComp = static_cast<HdiDrmComposition *>(mComposer->GetPostCompostion());
+    drmComp->SetDisplayOff(false);
     ret = drmComp->SetLayers(layers, *mClientLayer);
     DISPLAY_CHK_RETURN((ret != DISPLAY_SUCCESS), DISPLAY_FAILURE,
         DISPLAY_LOGE("PushFirstFrame SetLayers failed disp=%{public}u", mId));
@@ -350,11 +381,13 @@ int32_t DrmDisplay::RegDisplayVBlankCallback(VBlankCallback cb, void *data)
 int32_t DrmDisplay::SetDisplayVsyncEnabled(bool enabled)
 {
     DISPLAY_LOGD("disp=%{public}u enable %{public}d", mId, enabled);
+    mVsyncEnabled = enabled;
     if (!mVsyncWorker) {
         mVsyncWorker = std::make_unique<DrmVsyncWorker>(mDrmDevice->GetDrmFd());
         mVsyncWorker->Init();
     }
-    mVsyncWorker->EnableVsync(enabled);
+    bool effective = enabled && (mPowerStatus == POWER_STATUS_ON);
+    mVsyncWorker->EnableVsync(effective);
     return DISPLAY_SUCCESS;
 }
 
