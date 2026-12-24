@@ -976,6 +976,17 @@ public:
     uint32_t SrcStride() const { return srcStride_; }
     const uint8_t *GammaLut() const { return gammaLut_; }
 
+    void SetAeBias(float ev)
+    {
+        float clamped = std::max(-2.0f, std::min(2.0f, ev));
+        aeBiasScale_.store(std::pow(2.0f, clamped));
+    }
+
+    void SetZoomRatio(float ratio)
+    {
+        zoomRatio_.store(std::max(1.0f, std::min(4.0f, ratio)));
+    }
+
     void DemosaicToBuffer(const uint8_t *raw, uint8_t *dst, uint32_t dstSize,
                           int32_t dstW, int32_t dstH, int32_t dstStride, int32_t format,
                           float awbR, float awbB, float swGain, bool mirrorX) const
@@ -983,13 +994,18 @@ public:
         if (!raw || !dst || dstW <= 0 || dstH <= 0 || dstSize == 0) {
             return;
         }
-        // Aspect-preserving center crop from srcW_ x srcH_ (4:3) to dstW x dstH
+        // Aspect-preserving center crop from srcW_ x srcH_ (4:3) to dstW x dstH, with digital zoom
         int cropW = static_cast<int>(srcW_);
         int cropH = static_cast<int>(srcH_);
         if (static_cast<int64_t>(srcW_) * dstH > static_cast<int64_t>(dstW) * srcH_) {
             cropW = static_cast<int>((static_cast<int64_t>(srcH_) * dstW) / dstH) & ~1;
         } else {
             cropH = static_cast<int>((static_cast<int64_t>(srcW_) * dstH) / dstW) & ~1;
+        }
+        float z = zoomRatio_.load();
+        if (z > 1.01f) {
+            cropW = static_cast<int>(cropW / z) & ~1;
+            cropH = static_cast<int>(cropH / z) & ~1;
         }
         cropW = std::max(8, std::min(static_cast<int>(srcW_), cropW));
         cropH = std::max(8, std::min(static_cast<int>(srcH_), cropH));
@@ -1189,8 +1205,8 @@ private:
             awbB_ = awbB_ * 0.75f + targetB * 0.25f;
         }
 
-        // Hardware AE targeting linear mean luma ~78 (~150 after gamma 2.2)
-        constexpr float kTargetLuma = 78.0f;
+        // Hardware AE targeting linear mean luma ~78 (~150 after gamma 2.2), modulated by EV bias
+        float kTargetLuma = std::max(18.0f, std::min(190.0f, 78.0f * aeBiasScale_.load()));
         float ratio = kTargetLuma / std::max(1.5f, luma);
         // Damped proportional step to avoid oscillation
         float step = 1.0f + (std::max(0.45f, std::min(2.2f, ratio)) - 1.0f) * 0.45f;
@@ -1359,6 +1375,8 @@ private:
     float awbR_ = 1.20f;
     float awbB_ = 1.35f;
     float swGain_ = 1.0f;
+    std::atomic<float> aeBiasScale_ { 1.0f };
+    std::atomic<float> zoomRatio_ { 1.0f };
     uint8_t gammaLut_[256] {};
 
     int crmFd_ = -1;
@@ -1394,7 +1412,7 @@ private:
 
 static std::vector<uint8_t> BuildCameraAbilityVec(bool isFront, const Sm8850CameraHwInfo &hw)
 {
-    auto meta = std::make_shared<CameraMetadata>(64, 4096);
+    auto meta = std::make_shared<CameraMetadata>(128, 8192);
 
     uint8_t pos = isFront ? OHOS_CAMERA_POSITION_FRONT : OHOS_CAMERA_POSITION_BACK;
     meta->addEntry(OHOS_ABILITY_CAMERA_POSITION, &pos, 1);
@@ -1411,19 +1429,41 @@ static std::vector<uint8_t> BuildCameraAbilityVec(bool isFront, const Sm8850Came
     meta->addEntry(OHOS_SENSOR_ORIENTATION, &orientation, 1);
 
     int32_t basicCfg[] = {
+        OHOS_CAMERA_FORMAT_RGBA_8888, 640, 360,
         OHOS_CAMERA_FORMAT_RGBA_8888, 640, 480,
+        OHOS_CAMERA_FORMAT_RGBA_8888, 1088, 1088,
+        OHOS_CAMERA_FORMAT_RGBA_8888, 1280, 592,
         OHOS_CAMERA_FORMAT_RGBA_8888, 1280, 720,
         OHOS_CAMERA_FORMAT_RGBA_8888, 1280, 960,
+        OHOS_CAMERA_FORMAT_RGBA_8888, 1600, 1200,
         OHOS_CAMERA_FORMAT_RGBA_8888, 1920, 1080,
+        OHOS_CAMERA_FORMAT_RGBA_8888, 2336, 1080,
+        OHOS_CAMERA_FORMAT_RGBA_8888, 3840, 2160,
+        OHOS_CAMERA_FORMAT_YCRCB_420_SP, 640, 360,
         OHOS_CAMERA_FORMAT_YCRCB_420_SP, 640, 480,
+        OHOS_CAMERA_FORMAT_YCRCB_420_SP, 1088, 1088,
+        OHOS_CAMERA_FORMAT_YCRCB_420_SP, 1280, 592,
         OHOS_CAMERA_FORMAT_YCRCB_420_SP, 1280, 720,
         OHOS_CAMERA_FORMAT_YCRCB_420_SP, 1280, 960,
+        OHOS_CAMERA_FORMAT_YCRCB_420_SP, 1600, 1200,
         OHOS_CAMERA_FORMAT_YCRCB_420_SP, 1920, 1080,
+        OHOS_CAMERA_FORMAT_YCRCB_420_SP, 2336, 1080,
+        OHOS_CAMERA_FORMAT_YCRCB_420_SP, 3840, 2160,
+        OHOS_CAMERA_FORMAT_JPEG, 640, 360,
         OHOS_CAMERA_FORMAT_JPEG, 640, 480,
         OHOS_CAMERA_FORMAT_JPEG, 1280, 720,
         OHOS_CAMERA_FORMAT_JPEG, 1280, 960,
         OHOS_CAMERA_FORMAT_JPEG, 1600, 1200,
         OHOS_CAMERA_FORMAT_JPEG, 1920, 1080,
+        OHOS_CAMERA_FORMAT_JPEG, 2336, 1080,
+        OHOS_CAMERA_FORMAT_JPEG, 3072, 3072,
+        OHOS_CAMERA_FORMAT_JPEG, 3120, 3120,
+        OHOS_CAMERA_FORMAT_JPEG, 3264, 2448,
+        OHOS_CAMERA_FORMAT_JPEG, 3840, 2160,
+        OHOS_CAMERA_FORMAT_JPEG, 4096, 1888,
+        OHOS_CAMERA_FORMAT_JPEG, 4096, 2304,
+        OHOS_CAMERA_FORMAT_JPEG, 4096, 3072,
+        OHOS_CAMERA_FORMAT_JPEG, 4160, 1920,
     };
     meta->addEntry(OHOS_ABILITY_STREAM_AVAILABLE_BASIC_CONFIGURATIONS,
                    basicCfg, sizeof(basicCfg) / sizeof(basicCfg[0]));
@@ -1443,8 +1483,17 @@ static std::vector<uint8_t> BuildCameraAbilityVec(bool isFront, const Sm8850Came
     float focalLen = 24.0f;
     meta->addEntry(OHOS_ABILITY_FOCAL_LENGTH, &focalLen, 1);
 
+    int32_t eqFocus[] = { 100, 24 };
+    meta->addEntry(OHOS_ABILITY_EQUIVALENT_FOCUS, eqFocus, 2);
+
     uint8_t aeModes[] = { OHOS_CAMERA_AE_MODE_ON };
     meta->addEntry(OHOS_CONTROL_AE_AVAILABLE_MODES, aeModes, 1);
+
+    int32_t aeCompRange[] = { -6, 6 };
+    meta->addEntry(OHOS_ABILITY_AE_COMPENSATION_RANGE, aeCompRange, 2);
+
+    camera_rational_t aeCompStep = { 1, 3 };
+    meta->addEntry(OHOS_ABILITY_AE_COMPENSATION_STEP, &aeCompStep, 1);
 
     uint8_t exposureModes[] = {
         OHOS_CAMERA_EXPOSURE_MODE_AUTO,
@@ -1459,6 +1508,7 @@ static std::vector<uint8_t> BuildCameraAbilityVec(bool isFront, const Sm8850Came
         OHOS_CAMERA_FOCUS_MODE_LOCKED,
     };
     meta->addEntry(OHOS_ABILITY_FOCUS_MODES, focusModes, sizeof(focusModes));
+    meta->addEntry(OHOS_CONTROL_AF_AVAILABLE_MODES, focusModes, sizeof(focusModes));
 
     uint8_t meterModes[] = {
         OHOS_CAMERA_SPOT_METERING,
@@ -1485,7 +1535,14 @@ static std::vector<uint8_t> BuildCameraAbilityVec(bool isFront, const Sm8850Came
     float zoomRange[] = { 1.0f, 4.0f };
     meta->addEntry(OHOS_ABILITY_ZOOM_RATIO_RANGE, zoomRange, 2);
 
-    int32_t jpegMaxSize = 8 * 1024 * 1024;
+    int32_t sceneZoomCap[] = {
+        0, 100, 400,
+        1, 100, 400,
+        2, 100, 400,
+    };
+    meta->addEntry(OHOS_ABILITY_SCENE_ZOOM_CAP, sceneZoomCap, sizeof(sceneZoomCap) / sizeof(sceneZoomCap[0]));
+
+    int32_t jpegMaxSize = 16 * 1024 * 1024;
     meta->addEntry(OHOS_JPEG_MAX_SIZE, &jpegMaxSize, 1);
 
     int32_t thumbSizes[] = { 0, 0, 320, 240 };
@@ -1659,11 +1716,31 @@ public:
         return VDI_OK;
     }
 
+    void SetAeBias(float ev)
+    {
+        aeBiasEv_.store(ev);
+        std::lock_guard<std::mutex> slk(spectraMu_);
+        if (spectra_) {
+            spectra_->SetAeBias(ev);
+        }
+    }
+
+    void SetZoomRatio(float z)
+    {
+        zoomRatio_.store(z);
+        std::lock_guard<std::mutex> slk(spectraMu_);
+        if (spectra_) {
+            spectra_->SetZoomRatio(z);
+        }
+    }
+
     std::shared_ptr<Sm8850SpectraCamera> EnsureSpectraStarted()
     {
         std::lock_guard<std::mutex> slk(spectraMu_);
         if (!spectra_) {
             auto cam = std::make_shared<Sm8850SpectraCamera>(isFront_, hw_);
+            cam->SetAeBias(aeBiasEv_.load());
+            cam->SetZoomRatio(zoomRatio_.load());
             if (cam->Start()) {
                 spectra_ = cam;
             } else {
@@ -1673,8 +1750,63 @@ public:
         return spectra_;
     }
 
+    static void RotateRgb24(const std::vector<uint8_t> &src, int srcW, int srcH,
+                            int rotCwDeg, std::vector<uint8_t> &dst, int &dstW, int &dstH)
+    {
+        int deg = ((rotCwDeg % 360) + 360) % 360;
+        if (deg == 90) {
+            dstW = srcH;
+            dstH = srcW;
+            dst.resize(src.size());
+            for (int y = 0; y < srcH; y++) {
+                const uint8_t *sRow = src.data() + static_cast<size_t>(y) * srcW * 3;
+                int dx = srcH - 1 - y;
+                for (int x = 0; x < srcW; x++) {
+                    uint8_t *dPx = dst.data() + (static_cast<size_t>(x) * dstW + dx) * 3;
+                    dPx[0] = sRow[x * 3 + 0];
+                    dPx[1] = sRow[x * 3 + 1];
+                    dPx[2] = sRow[x * 3 + 2];
+                }
+            }
+        } else if (deg == 270) {
+            dstW = srcH;
+            dstH = srcW;
+            dst.resize(src.size());
+            for (int y = 0; y < srcH; y++) {
+                const uint8_t *sRow = src.data() + static_cast<size_t>(y) * srcW * 3;
+                int dx = y;
+                for (int x = 0; x < srcW; x++) {
+                    int dy = srcW - 1 - x;
+                    uint8_t *dPx = dst.data() + (static_cast<size_t>(dy) * dstW + dx) * 3;
+                    dPx[0] = sRow[x * 3 + 0];
+                    dPx[1] = sRow[x * 3 + 1];
+                    dPx[2] = sRow[x * 3 + 2];
+                }
+            }
+        } else if (deg == 180) {
+            dstW = srcW;
+            dstH = srcH;
+            dst.resize(src.size());
+            for (int y = 0; y < srcH; y++) {
+                const uint8_t *sRow = src.data() + static_cast<size_t>(y) * srcW * 3;
+                uint8_t *dRow = dst.data() + static_cast<size_t>(srcH - 1 - y) * srcW * 3;
+                for (int x = 0; x < srcW; x++) {
+                    int dx = srcW - 1 - x;
+                    dRow[dx * 3 + 0] = sRow[x * 3 + 0];
+                    dRow[dx * 3 + 1] = sRow[x * 3 + 1];
+                    dRow[dx * 3 + 2] = sRow[x * 3 + 2];
+                }
+            }
+        } else {
+            dstW = srcW;
+            dstH = srcH;
+            dst = src;
+        }
+    }
+
     void PushOneFrame(const std::shared_ptr<StreamState> &st, int32_t captureId,
-                      const std::shared_ptr<Sm8850SpectraCamera> &cam, uint64_t &lastSeq)
+                      const std::shared_ptr<Sm8850SpectraCamera> &cam, uint64_t &lastSeq,
+                      int32_t jpegRotation = 0, bool captureMirror = false, int jpegQuality = 88)
     {
         if (!st->producer) {
             return;
@@ -1716,23 +1848,39 @@ public:
             int jh = reqCfg.height;
             std::vector<uint8_t> rgb24(static_cast<size_t>(jw) * jh * 3);
             cam->DemosaicToBuffer(raw.data(), rgb24.data(), static_cast<uint32_t>(rgb24.size()),
-                                  jw, jh, jw * 3, -1, awbR, awbB, swGain, false);
+                                  jw, jh, jw * 3, -1, awbR, awbB, swGain, captureMirror);
+            std::vector<uint8_t> rotRgb;
+            const uint8_t *encPtr = rgb24.data();
+            int outW = jw;
+            int outH = jh;
+            int normRot = ((jpegRotation % 360) + 360) % 360;
+            if (normRot != 0) {
+                RotateRgb24(rgb24, jw, jh, normRot, rotRgb, outW, outH);
+                encPtr = rotRgb.data();
+            }
             std::vector<uint8_t> jpeg;
-            Sm8850JpegEncoder::EncodeRgb24(rgb24.data(), jw, jh, jpeg, 88);
+            Sm8850JpegEncoder::EncodeRgb24(encPtr, outW, outH, jpeg, jpegQuality);
             uint32_t copyLen = static_cast<uint32_t>(std::min(jpeg.size(), static_cast<size_t>(sb->GetSize())));
             if (sb->GetVirAddr() && copyLen > 0) {
                 memcpy(sb->GetVirAddr(), jpeg.data(), copyLen);
             }
+            int64_t imgId = nextImageId_.fetch_add(1);
             if (sb->GetExtraData()) {
                 sb->GetExtraData()->ExtraSet(OHOS::Camera::dataSize, static_cast<int32_t>(copyLen));
                 sb->GetExtraData()->ExtraSet(OHOS::Camera::timeStamp, static_cast<int64_t>(nowNs));
                 sb->GetExtraData()->ExtraSet(OHOS::Camera::streamId, st->info.streamId_);
                 sb->GetExtraData()->ExtraSet(OHOS::Camera::captureId, captureId);
-                sb->GetExtraData()->ExtraSet(OHOS::Camera::dataWidth, jw);
-                sb->GetExtraData()->ExtraSet(OHOS::Camera::dataHeight, jh);
+                sb->GetExtraData()->ExtraSet(OHOS::Camera::dataWidth, outW);
+                sb->GetExtraData()->ExtraSet(OHOS::Camera::dataHeight, outH);
+                sb->GetExtraData()->ExtraSet(OHOS::Camera::deferredImageFormat, static_cast<int32_t>(1)); // PhotoFormat::JPG
+                sb->GetExtraData()->ExtraSet(OHOS::Camera::isDegradedImage, static_cast<int32_t>(0));
+                sb->GetExtraData()->ExtraSet(OHOS::Camera::imageCount, static_cast<int32_t>(1));
+                sb->GetExtraData()->ExtraSet(OHOS::Camera::imageId, imgId);
+                sb->GetExtraData()->ExtraSet(OHOS::Camera::burstSequenceId, static_cast<int32_t>(-1));
+                sb->GetExtraData()->ExtraSet(OHOS::Camera::deferredProcessingType, static_cast<int32_t>(0));
             }
-            HDF_LOGI("SM8850 Camera %{public}s captured JPEG %{public}dx%{public}d (%{public}u bytes)",
-                     cameraId_.c_str(), jw, jh, copyLen);
+            HDF_LOGI("SM8850 Camera %{public}s captured JPEG %{public}dx%{public}d rot=%{public}d mirror=%{public}d (%{public}u bytes, buf=%{public}u)",
+                     cameraId_.c_str(), outW, outH, normRot, captureMirror, copyLen, sb->GetSize());
         } else {
             cam->DemosaicToBuffer(raw.data(), static_cast<uint8_t *>(sb->GetVirAddr()), sb->GetSize(),
                                   sb->GetWidth(), sb->GetHeight(), sb->GetStride(), sb->GetFormat(),
@@ -1754,47 +1902,90 @@ public:
 
     int32_t Capture(int32_t captureId, const VdiCaptureInfo &info, bool isStreaming) override
     {
+        int32_t jpegRotation = 0;
+        bool captureMirror = isFront_;
+        int jpegQuality = 88;
+        if (!isStreaming && !info.captureSetting_.empty()) {
+            std::shared_ptr<CameraMetadata> meta;
+            MetadataUtils::ConvertVecToMetadata(info.captureSetting_, meta);
+            if (meta && meta->get()) {
+                camera_metadata_item_t item {};
+                if (FindCameraMetadataItem(meta->get(), OHOS_JPEG_ORIENTATION, &item) == CAM_META_SUCCESS && item.count > 0) {
+                    jpegRotation = item.data.i32[0];
+                }
+                if (isFront_ &&
+                    FindCameraMetadataItem(meta->get(), OHOS_CONTROL_CAPTURE_MIRROR, &item) == CAM_META_SUCCESS &&
+                    item.count > 0) {
+                    captureMirror = (item.data.u8[0] == OHOS_CAMERA_MIRROR_ON);
+                }
+                if (FindCameraMetadataItem(meta->get(), OHOS_JPEG_QUALITY, &item) == CAM_META_SUCCESS && item.count > 0) {
+                    uint8_t q = item.data.u8[0];
+                    jpegQuality = (q == OHOS_CAMERA_JPEG_LEVEL_HIGH) ? 92 : ((q == OHOS_CAMERA_JPEG_LEVEL_LOW) ? 75 : 86);
+                }
+            }
+            if (!isFront_) {
+                captureMirror = false;
+                jpegRotation = (jpegRotation + 180) % 360;
+            }
+            HDF_LOGI("SM8850 Camera %{public}s Capture(still) id=%{public}d rot=%{public}d mirror=%{public}d q=%{public}d",
+                     cameraId_.c_str(), captureId, jpegRotation, captureMirror, jpegQuality);
+        }
+
         if (callback_) {
             callback_->OnCaptureStarted(captureId, info.streamIds_);
         }
         auto cam = EnsureSpectraStarted();
-        std::lock_guard<std::mutex> lk(mu_);
-        for (int32_t sid : info.streamIds_) {
-            auto it = streams_.find(sid);
-            if (it == streams_.end()) {
-                continue;
+        std::vector<std::pair<int32_t, std::shared_ptr<StreamState>>> stillTargets;
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            for (int32_t sid : info.streamIds_) {
+                auto it = streams_.find(sid);
+                if (it == streams_.end()) {
+                    continue;
+                }
+                auto st = it->second;
+                st->activeCaptureId = captureId;
+                if (!isStreaming) {
+                    stillTargets.push_back({ sid, st });
+                } else {
+                    st->streaming = false;
+                    if (st->worker.joinable()) {
+                        st->worker.join();
+                    }
+                    st->streaming = true;
+                    st->frameCount = 0;
+                    st->worker = std::thread([this, st, captureId, cam]() {
+                        uint64_t lastSeq = 0;
+                        while (st->streaming.load()) {
+                            PushOneFrame(st, captureId, cam, lastSeq);
+                        }
+                    });
+                }
             }
-            auto st = it->second;
-            st->activeCaptureId = captureId;
-            if (!isStreaming) {
-                uint64_t seq = 0;
-                PushOneFrame(st, captureId, cam, seq);
-                if (callback_) {
-                    if (info.enableShutterCallback_) {
+        }
+        if (!stillTargets.empty()) {
+            bool enableShutter = info.enableShutterCallback_;
+            sptr<Sm8850StreamOperatorVdi> self(this);
+            std::thread([self, stillTargets, captureId, cam, enableShutter, jpegRotation, captureMirror, jpegQuality]() {
+                for (const auto &p : stillTargets) {
+                    int32_t sid = p.first;
+                    auto st = p.second;
+                    if (self->callback_ && enableShutter) {
                         auto ts = static_cast<uint64_t>(
                             std::chrono::duration_cast<std::chrono::nanoseconds>(
                                 std::chrono::steady_clock::now().time_since_epoch()).count());
-                        callback_->OnFrameShutter(captureId, { sid }, ts);
+                        self->callback_->OnFrameShutter(captureId, { sid }, ts);
                     }
-                    VdiCaptureEndedInfo endInfo {};
-                    endInfo.streamId_ = sid;
-                    endInfo.frameCount_ = 1;
-                    callback_->OnCaptureEnded(captureId, { endInfo });
-                }
-            } else {
-                st->streaming = false;
-                if (st->worker.joinable()) {
-                    st->worker.join();
-                }
-                st->streaming = true;
-                st->frameCount = 0;
-                st->worker = std::thread([this, st, captureId, cam]() {
-                    uint64_t lastSeq = 0;
-                    while (st->streaming.load()) {
-                        PushOneFrame(st, captureId, cam, lastSeq);
+                    uint64_t seq = 0;
+                    self->PushOneFrame(st, captureId, cam, seq, jpegRotation, captureMirror, jpegQuality);
+                    if (self->callback_) {
+                        VdiCaptureEndedInfo endInfo {};
+                        endInfo.streamId_ = sid;
+                        endInfo.frameCount_ = 1;
+                        self->callback_->OnCaptureEnded(captureId, { endInfo });
                     }
-                });
-            }
+                }
+            }).detach();
         }
         return VDI_OK;
     }
@@ -1846,6 +2037,9 @@ private:
     std::map<int32_t, std::shared_ptr<StreamState>> streams_;
     std::mutex spectraMu_;
     std::shared_ptr<Sm8850SpectraCamera> spectra_;
+    std::atomic<float> aeBiasEv_ { 0.0f };
+    std::atomic<float> zoomRatio_ { 1.0f };
+    std::atomic<int64_t> nextImageId_ { 1 };
 };
 
 class Sm8850CameraDeviceVdi : public ICameraDeviceVdi {
@@ -1853,7 +2047,8 @@ public:
     Sm8850CameraDeviceVdi(const std::string &cameraId, bool isFront,
                           const Sm8850CameraHwInfo &hw,
                           const sptr<ICameraDeviceVdiCallback> &cb)
-        : cameraId_(cameraId), isFront_(isFront), hw_(hw), callback_(cb) {}
+        : cameraId_(cameraId), isFront_(isFront), hw_(hw), callback_(cb),
+          alive_(std::make_shared<std::atomic<bool>>(true)) {}
 
     ~Sm8850CameraDeviceVdi() override
     {
@@ -1871,9 +2066,77 @@ public:
         return streamOperator ? VDI_OK : static_cast<int32_t>(INSUFFICIENT_RESOURCES);
     }
 
+    void Emit3AResult(uint8_t focusMode, uint8_t focusState, uint8_t exposureState)
+    {
+        sptr<ICameraDeviceVdiCallback> cb;
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            cb = callback_;
+        }
+        if (!cb) {
+            return;
+        }
+        auto resMeta = std::make_shared<CameraMetadata>(16, 256);
+        resMeta->addEntry(OHOS_CONTROL_FOCUS_MODE, &focusMode, 1);
+        resMeta->addEntry(OHOS_CONTROL_FOCUS_STATE, &focusState, 1);
+        resMeta->addEntry(OHOS_CONTROL_EXPOSURE_STATE, &exposureState, 1);
+        std::vector<uint8_t> vec;
+        MetadataUtils::ConvertMetadataToVec(resMeta, vec);
+        auto ts = static_cast<uint64_t>(
+            std::chrono::duration_cast<std::chrono::nanoseconds>(
+                std::chrono::steady_clock::now().time_since_epoch()).count());
+        cb->OnResult(ts, vec);
+    }
+
     int32_t UpdateSettings(const std::vector<uint8_t> &settings) override
     {
-        (void)settings;
+        if (settings.empty()) {
+            return VDI_OK;
+        }
+        std::shared_ptr<CameraMetadata> meta;
+        MetadataUtils::ConvertVecToMetadata(settings, meta);
+        if (!meta || !meta->get()) {
+            return VDI_OK;
+        }
+        bool triggerFocus = false;
+        uint8_t fMode = focusMode_;
+        sptr<Sm8850StreamOperatorVdi> op;
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            op = streamOp_;
+            camera_metadata_item_t item {};
+            if (FindCameraMetadataItem(meta->get(), OHOS_CONTROL_FOCUS_MODE, &item) == CAM_META_SUCCESS && item.count > 0) {
+                focusMode_ = item.data.u8[0];
+                fMode = focusMode_;
+                triggerFocus = true;
+            }
+            if (FindCameraMetadataItem(meta->get(), OHOS_CONTROL_AF_REGIONS, &item) == CAM_META_SUCCESS && item.count > 0) {
+                triggerFocus = true;
+            }
+            if (FindCameraMetadataItem(meta->get(), OHOS_CONTROL_AE_EXPOSURE_COMPENSATION, &item) == CAM_META_SUCCESS && item.count > 0) {
+                int32_t comp = item.data.i32[0];
+                if (op) {
+                    op->SetAeBias(static_cast<float>(comp) / 3.0f);
+                }
+                triggerFocus = true;
+            }
+            if (FindCameraMetadataItem(meta->get(), OHOS_CONTROL_ZOOM_RATIO, &item) == CAM_META_SUCCESS && item.count > 0) {
+                if (op) {
+                    op->SetZoomRatio(item.data.f[0]);
+                }
+            }
+        }
+        if (triggerFocus) {
+            Emit3AResult(fMode, OHOS_CAMERA_FOCUS_STATE_SCAN, OHOS_CAMERA_EXPOSURE_STATE_SCAN);
+            auto alive = alive_;
+            sptr<Sm8850CameraDeviceVdi> self(this);
+            std::thread([self, alive, fMode]() {
+                usleep(60000);
+                if (alive->load()) {
+                    self->Emit3AResult(fMode, OHOS_CAMERA_FOCUS_STATE_FOCUSED, OHOS_CAMERA_EXPOSURE_STATE_CONVERGED);
+                }
+            }).detach();
+        }
         return VDI_OK;
     }
 
@@ -1905,11 +2168,13 @@ public:
 
     int32_t Close() override
     {
+        alive_->store(false);
         sptr<Sm8850StreamOperatorVdi> op;
         {
             std::lock_guard<std::mutex> lk(mu_);
             op = streamOp_;
             streamOp_ = nullptr;
+            callback_ = nullptr;
         }
         if (op) {
             op->StopAllStreams();
@@ -1922,9 +2187,11 @@ private:
     bool isFront_ = false;
     Sm8850CameraHwInfo hw_;
     sptr<ICameraDeviceVdiCallback> callback_;
+    std::shared_ptr<std::atomic<bool>> alive_;
     std::mutex mu_;
     sptr<Sm8850StreamOperatorVdi> streamOp_;
     std::vector<int32_t> enabledResults_;
+    uint8_t focusMode_ = OHOS_CAMERA_FOCUS_MODE_CONTINUOUS_AUTO;
 };
 
 class Sm8850CameraHostVdi : public ICameraHostVdi {
