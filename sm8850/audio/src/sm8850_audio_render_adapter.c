@@ -18,12 +18,14 @@
 #include <fcntl.h>
 #include <math.h>
 #include <pthread.h>
+#include <sched.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
+#include <sys/resource.h>
 #include <sys/syscall.h>
 #include <time.h>
 #include <unistd.h>
@@ -52,11 +54,11 @@
 #define NUM_PERIODS             8u
 #define PERIOD_BYTES            16384u
 #define RING_BYTES              (NUM_PERIODS * PERIOD_BYTES)
-#define MAX_IN_FLIGHT           3u
+#define MAX_IN_FLIGHT           6u
 
-/* Fast / MMAP low-latency channel parameters (48 kHz stereo: 240 frames = 5 ms, 1920 frames = 40 ms ring) */
-#define MMAP_TRANSFER_FRAMES    240u
-#define MMAP_TOTAL_FRAMES       1920u
+/* Fast / MMAP ultra-low-latency channel parameters (48 kHz stereo: 120 frames = 2.5 ms, 960 frames = 20 ms ring) */
+#define MMAP_TRANSFER_FRAMES    120u
+#define MMAP_TOTAL_FRAMES       960u
 
 static const char *const g_leftAmps[3]  = { "0-0034",  "0-0036",  "0-0037" };
 static const char *const g_rightAmps[3] = { "22-0034", "22-0036", "22-0037" };
@@ -616,7 +618,7 @@ static void WritePcmExLocked(const uint8_t *src, size_t inBytes,
                 if (!g_st.ampsAwake) {
                     WakeAllAmps();
                 }
-            } else if (g_st.ampsAwake && ++g_st.silentBufs >= 90) {
+            } else if (g_st.ampsAwake && ++g_st.silentBufs >= 600) {
                 SleepAllAmps();
                 g_st.silentBufs = 0;
             }
@@ -650,11 +652,24 @@ static int CreateSharedMemFd(const char *name, size_t size)
 static void *MmapPumpThread(void *arg)
 {
     (void)arg;
+    (void)pthread_setname_np(pthread_self(), "SM8850MmapPump");
+    /* Elevate Fast/MMAP pump thread to SCHED_FIFO (or nice -19 fallback) and pin to SM8850 perf/prime cores (cpu 4..7) */
+    struct sched_param sp = { .sched_priority = 4 };
+    if (pthread_setschedparam(pthread_self(), SCHED_FIFO, &sp) != 0) {
+        (void)setpriority(PRIO_PROCESS, 0, -19);
+    }
+    cpu_set_t cpuset;
+    CPU_ZERO(&cpuset);
+    for (int c = 4; c < 8; c++) {
+        CPU_SET(c, &cpuset);
+    }
+    (void)sched_setaffinity(0, sizeof(cpuset), &cpuset);
+
     struct timespec nextTick;
     clock_gettime(CLOCK_MONOTONIC, &nextTick);
 
     uint8_t localBuf[MMAP_TRANSFER_FRAMES * 8]; /* max 32-bit stereo */
-    AUDIO_FUNC_LOGI("SM8850 Fast/MMAP pump thread started (transfer=%{public}u frames)", g_st.mmapTransferFrames);
+    AUDIO_FUNC_LOGI("SM8850 Fast/MMAP pump thread started (transfer=%{public}u frames = 2.5ms)", g_st.mmapTransferFrames);
 
     while (1) {
         pthread_mutex_lock(&g_st.mtx);
@@ -670,13 +685,15 @@ static void *MmapPumpThread(void *arg)
         enum AudioFormat fmt = g_st.mmapFormat;
         size_t fb = FormatBps(fmt) * ch;
 
-        uint32_t frameIdx = (uint32_t)(g_st.mmapFrames % tot);
+        uint64_t curFrames = __atomic_load_n(&g_st.mmapFrames, __ATOMIC_RELAXED);
+        uint32_t frameIdx = (uint32_t)(curFrames % tot);
         uint32_t firstPart = tot - frameIdx;
         if (firstPart > tf) firstPart = tf;
         uint32_t secondPart = tf - firstPart;
 
         size_t b1 = firstPart * fb;
         size_t b2 = secondPart * fb;
+        __atomic_store_n(&g_st.mmapFrames, curFrames + tf, __ATOMIC_RELEASE);
         if (b1 + b2 <= sizeof(localBuf)) {
             memcpy(localBuf, g_st.mmapVirt + frameIdx * fb, b1);
             if (b2 > 0) {
@@ -689,7 +706,6 @@ static void *MmapPumpThread(void *arg)
             }
             WritePcmExLocked(localBuf, b1 + b2, sr, ch, fmt);
         }
-        g_st.mmapFrames += tf;
         pthread_mutex_unlock(&g_st.mtx);
 
         uint64_t stepNs = ((uint64_t)tf * 1000000000ULL) / (uint64_t)sr;
@@ -697,6 +713,19 @@ static void *MmapPumpThread(void *arg)
         while (nextTick.tv_nsec >= 1000000000L) {
             nextTick.tv_nsec -= 1000000000L;
             nextTick.tv_sec += 1;
+        }
+        struct timespec now;
+        clock_gettime(CLOCK_MONOTONIC, &now);
+        int64_t lagNs = (int64_t)(now.tv_sec - nextTick.tv_sec) * 1000000000LL +
+                        (int64_t)(now.tv_nsec - nextTick.tv_nsec);
+        if (lagNs > 0) {
+            /* Never burst back-to-back with 0ms sleep (which would overtake HpaeFastSinkOutputNode) */
+            nextTick = now;
+            nextTick.tv_nsec += (long)stepNs;
+            while (nextTick.tv_nsec >= 1000000000L) {
+                nextTick.tv_nsec -= 1000000000L;
+                nextTick.tv_sec += 1;
+            }
         }
         clock_nanosleep(CLOCK_MONOTONIC, TIMER_ABSTIME, &nextTick, NULL);
     }
@@ -801,6 +830,11 @@ int32_t AudioInterfaceLibModeRender(
 {
     if (handleData == NULL) {
         return HDF_ERR_INVALID_PARAM;
+    }
+
+    if (cmdId == AUDIO_DRV_PCM_IOCTL_MMAP_POSITION) {
+        handleData->frameRenderMode.frames = __atomic_load_n(&g_st.mmapFrames, __ATOMIC_ACQUIRE);
+        return HDF_SUCCESS;
     }
 
     pthread_mutex_lock(&g_st.mtx);
