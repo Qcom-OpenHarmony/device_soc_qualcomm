@@ -4,17 +4,28 @@
  *
  * OpenHarmony 7.0 Primary Audio Render Adapter (libaudio_render_adapter.z.so)
  * for Qualcomm SM8850 (AudioReach SPF over shared Sm8850SpfBus)
- * driving 6x NXP TFA9866 Smart Speaker Amplifiers over Primary LPAIF I2S/TDM.
+ * driving 6x NXP TFA9866 Smart Speaker Amplifiers (4x 7-ohm mid-high + 2x 4.8-ohm woofers)
+ * over Primary LPAIF I2S/TDM, with:
+ *   - Tablet Bass DSP (45 Hz sub-bass protection HPF + +6.5 dB @ 115 Hz low-shelf bass boost + soft limiter)
+ *   - Fast / Low-Latency MMAP channel (5ms period, shared memfd ring buffer + RT pump thread)
  */
+
+#ifndef _GNU_SOURCE
+#define _GNU_SOURCE
+#endif
 
 #include <errno.h>
 #include <fcntl.h>
+#include <math.h>
 #include <pthread.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/mman.h>
+#include <sys/syscall.h>
+#include <time.h>
 #include <unistd.h>
 
 #include "audio_if_lib_render.h"
@@ -43,8 +54,26 @@
 #define RING_BYTES              (NUM_PERIODS * PERIOD_BYTES)
 #define MAX_IN_FLIGHT           3u
 
+/* Fast / MMAP low-latency channel parameters (48 kHz stereo: 240 frames = 5 ms, 1920 frames = 40 ms ring) */
+#define MMAP_TRANSFER_FRAMES    240u
+#define MMAP_TOTAL_FRAMES       1920u
+
 static const char *const g_leftAmps[3]  = { "0-0034",  "0-0036",  "0-0037" };
 static const char *const g_rightAmps[3] = { "22-0034", "22-0036", "22-0037" };
+
+/* Biquad filter state (Direct Form II Transposed) */
+struct BiquadState {
+    float b0, b1, b2, a1, a2;
+    float z1[2];
+    float z2[2];
+};
+
+struct BassDsp {
+    bool initialized;
+    uint32_t sampleRate;
+    struct BiquadState hpf;   /* 45 Hz 2nd-order Butterworth sub-bass protection HPF */
+    struct BiquadState shelf; /* +6.5 dB @ 115 Hz low-shelf bass boost for 2x 4.8-ohm woofers */
+};
 
 struct Sm8850AudioState {
     pthread_mutex_t mtx;
@@ -57,7 +86,6 @@ struct Sm8850AudioState {
     uint32_t inFlight;
     uint32_t silentBufs;
     bool spfAcquired;
-    bool opened;
     bool started;
     bool ampsAwake;
     bool muted;
@@ -69,6 +97,25 @@ struct Sm8850AudioState {
     enum AudioFormat format;
     enum AudioChannelMode chMode;
     uint64_t totalFrames;
+    int normalOpenCount;
+
+    /* Fast / MMAP low-latency stream state */
+    const struct DevHandle *mmapHandle;
+    int mmapFd;
+    uint8_t *mmapVirt;
+    size_t mmapBytes;
+    uint32_t mmapTotalFrames;
+    uint32_t mmapTransferFrames;
+    uint32_t mmapSampleRate;
+    uint32_t mmapChannels;
+    enum AudioFormat mmapFormat;
+    uint64_t mmapFrames;
+    bool mmapRunning;
+    bool mmapThreadValid;
+    pthread_t mmapThread;
+
+    /* Tablet bass enhancement DSP */
+    struct BassDsp dsp;
 };
 
 static struct Sm8850AudioState g_st = {
@@ -82,7 +129,6 @@ static struct Sm8850AudioState g_st = {
     .inFlight = 0,
     .silentBufs = 0,
     .spfAcquired = false,
-    .opened = false,
     .started = false,
     .ampsAwake = false,
     .muted = false,
@@ -94,7 +140,93 @@ static struct Sm8850AudioState g_st = {
     .format = AUDIO_FORMAT_TYPE_PCM_16_BIT,
     .chMode = AUDIO_CHANNEL_NORMAL,
     .totalFrames = 0,
+    .normalOpenCount = 0,
+    .mmapHandle = NULL,
+    .mmapFd = -1,
+    .mmapVirt = NULL,
+    .mmapBytes = 0,
+    .mmapTotalFrames = 0,
+    .mmapTransferFrames = 0,
+    .mmapSampleRate = 48000,
+    .mmapChannels = 2,
+    .mmapFormat = AUDIO_FORMAT_TYPE_PCM_16_BIT,
+    .mmapFrames = 0,
+    .mmapRunning = false,
+    .mmapThreadValid = false,
 };
+
+static void BiquadInitHpf(struct BiquadState *bq, float fs, float fc, float q)
+{
+    const float pi = 3.14159265358979323846f;
+    float w0 = 2.0f * pi * fc / fs;
+    float cosw0 = cosf(w0);
+    float sinw0 = sinf(w0);
+    float alpha = sinw0 / (2.0f * q);
+    float a0 = 1.0f + alpha;
+
+    bq->b0 = ((1.0f + cosw0) * 0.5f) / a0;
+    bq->b1 = (-(1.0f + cosw0)) / a0;
+    bq->b2 = ((1.0f + cosw0) * 0.5f) / a0;
+    bq->a1 = (-2.0f * cosw0) / a0;
+    bq->a2 = (1.0f - alpha) / a0;
+    bq->z1[0] = bq->z1[1] = 0.0f;
+    bq->z2[0] = bq->z2[1] = 0.0f;
+}
+
+static void BiquadInitLowShelf(struct BiquadState *bq, float fs, float fc, float gainDb, float slope)
+{
+    const float pi = 3.14159265358979323846f;
+    float a = powf(10.0f, gainDb / 40.0f);
+    float w0 = 2.0f * pi * fc / fs;
+    float cosw0 = cosf(w0);
+    float sinw0 = sinf(w0);
+    float alpha = sinw0 * 0.5f * sqrtf((a + 1.0f / a) * (1.0f / slope - 1.0f) + 2.0f);
+    float twoSqrtAAlpha = 2.0f * sqrtf(a) * alpha;
+
+    float a0 = (a + 1.0f) + (a - 1.0f) * cosw0 + twoSqrtAAlpha;
+    bq->b0 = (a * ((a + 1.0f) - (a - 1.0f) * cosw0 + twoSqrtAAlpha)) / a0;
+    bq->b1 = (2.0f * a * ((a - 1.0f) - (a + 1.0f) * cosw0)) / a0;
+    bq->b2 = (a * ((a + 1.0f) - (a - 1.0f) * cosw0 - twoSqrtAAlpha)) / a0;
+    bq->a1 = (-2.0f * ((a - 1.0f) + (a + 1.0f) * cosw0)) / a0;
+    bq->a2 = ((a + 1.0f) + (a - 1.0f) * cosw0 - twoSqrtAAlpha) / a0;
+    bq->z1[0] = bq->z1[1] = 0.0f;
+    bq->z2[0] = bq->z2[1] = 0.0f;
+}
+
+static inline float BiquadStep(struct BiquadState *bq, int ch, float x)
+{
+    float y = bq->b0 * x + bq->z1[ch];
+    bq->z1[ch] = bq->b1 * x - bq->a1 * y + bq->z2[ch];
+    bq->z2[ch] = bq->b2 * x - bq->a2 * y;
+    return y;
+}
+
+static void EnsureBassDspLocked(uint32_t sampleRate)
+{
+    if (sampleRate == 0) sampleRate = 48000;
+    if (g_st.dsp.initialized && g_st.dsp.sampleRate == sampleRate) {
+        return;
+    }
+    BiquadInitHpf(&g_st.dsp.hpf, (float)sampleRate, 45.0f, 0.7071f);
+    BiquadInitLowShelf(&g_st.dsp.shelf, (float)sampleRate, 115.0f, 6.5f, 0.80f);
+    g_st.dsp.sampleRate = sampleRate;
+    g_st.dsp.initialized = true;
+}
+
+static inline float SoftLimit(float x)
+{
+    /* Smooth soft-knee limiter above +/-0.78 to prevent clipping on boosted bass transients */
+    const float knee = 0.78f;
+    const float ceiling = 0.98f;
+    float ax = fabsf(x);
+    if (ax <= knee) {
+        return x;
+    }
+    float excess = ax - knee;
+    float span = ceiling - knee;
+    float compressed = knee + span * (excess / (excess + span));
+    return (x < 0.0f) ? -compressed : compressed;
+}
 
 static int TfaWriteReg(const char *dev, uint8_t reg, uint16_t val)
 {
@@ -138,7 +270,7 @@ static void WakeAllAmps(void)
         TfaWriteReg(g_rightAmps[i], 0x00, 0xf258);
     }
     g_st.ampsAwake = true;
-    AUDIO_FUNC_LOGI("SM8850 woke all 6 TFA9866 speaker amps");
+    AUDIO_FUNC_LOGI("SM8850 woke all 6 TFA9866 speaker amps (4x 7ohm + 2x 4.8ohm woofers)");
 }
 
 static void SleepAllAmps(void)
@@ -348,7 +480,8 @@ static bool StartSpfLocked(void)
     g_st.started = true;
     g_st.curSlot = 0;
     g_st.inFlight = 0;
-    AUDIO_FUNC_LOGI("SM8850 AudioReach SPF 48kHz 32-bit stereo playback started (mem=0x%{public}x)", g_st.memHandle);
+    EnsureBassDspLocked(g_st.sampleRate);
+    AUDIO_FUNC_LOGI("SM8850 AudioReach SPF 48kHz 32-bit stereo playback started (mem=0x%{public}x, bass-dsp=on)", g_st.memHandle);
     return true;
 }
 
@@ -382,16 +515,24 @@ static int32_t ReadS24(const uint8_t *q)
     return ((int32_t)q[0] << 8) | ((int32_t)q[1] << 16) | ((int32_t)q[2] << 24);
 }
 
-static void WritePcmLocked(const uint8_t *src, size_t inBytes)
+static size_t FormatBps(enum AudioFormat fmt)
+{
+    if (fmt == AUDIO_FORMAT_TYPE_PCM_32_BIT) return 4;
+    if (fmt == AUDIO_FORMAT_TYPE_PCM_24_BIT) return 3;
+    if (fmt == AUDIO_FORMAT_TYPE_PCM_8_BIT)  return 1;
+    return 2;
+}
+
+static void WritePcmExLocked(const uint8_t *src, size_t inBytes,
+                             uint32_t sampleRate, uint32_t channels, enum AudioFormat format)
 {
     if (!src || inBytes == 0) return;
     if (!g_st.started && !StartSpfLocked()) return;
 
-    uint32_t ch = (g_st.channels == 1) ? 1u : 2u;
-    size_t bps = 2;
-    if (g_st.format == AUDIO_FORMAT_TYPE_PCM_32_BIT) bps = 4;
-    else if (g_st.format == AUDIO_FORMAT_TYPE_PCM_24_BIT) bps = 3;
-    else if (g_st.format == AUDIO_FORMAT_TYPE_PCM_8_BIT) bps = 1;
+    EnsureBassDspLocked(sampleRate);
+
+    uint32_t ch = (channels == 1) ? 1u : 2u;
+    size_t bps = FormatBps(format);
     size_t inFrameBytes = bps * ch;
     size_t frames = inBytes / inFrameBytes;
     if (frames == 0) return;
@@ -401,11 +542,14 @@ static void WritePcmLocked(const uint8_t *src, size_t inBytes)
         float v = g_st.volume / 100.0f;
         if (v < 0.0f) v = 0.0f;
         if (v > 1.0f) v = 1.0f;
-        scale = v * v * 0.60f;
+        scale = v * v * 0.85f;
     }
 
+    const float invInt32 = 1.0f / 2147483648.0f;
+    const float toInt32  = 2147483647.0f;
     const size_t maxOutFrames = PERIOD_BYTES / 8;
     size_t offsetFrames = 0;
+
     while (offsetFrames < frames) {
         size_t chunk = frames - offsetFrames;
         if (chunk > maxOutFrames) chunk = maxOutFrames;
@@ -421,32 +565,44 @@ static void WritePcmLocked(const uint8_t *src, size_t inBytes)
 
         bool nonZero = false;
         for (size_t i = 0; i < chunk; i++) {
-            float l = 0.0f, r = 0.0f;
+            float fl = 0.0f, fr = 0.0f;
             if (bps == 2) {
                 int16_t sl = 0, sr = 0;
                 memcpy(&sl, sptr + i * inFrameBytes, 2);
                 if (ch == 2) memcpy(&sr, sptr + i * inFrameBytes + 2, 2);
                 else sr = sl;
-                l = (float)sl * 65536.0f;
-                r = (float)sr * 65536.0f;
+                fl = (float)sl * (1.0f / 32768.0f);
+                fr = (float)sr * (1.0f / 32768.0f);
             } else if (bps == 4) {
                 int32_t sl = 0, sr = 0;
                 memcpy(&sl, sptr + i * inFrameBytes, 4);
                 if (ch == 2) memcpy(&sr, sptr + i * inFrameBytes + 4, 4);
                 else sr = sl;
-                l = (float)sl;
-                r = (float)sr;
+                fl = (float)sl * invInt32;
+                fr = (float)sr * invInt32;
             } else if (bps == 3) {
-                l = (float)ReadS24(sptr + i * inFrameBytes);
-                r = (ch == 2) ? (float)ReadS24(sptr + i * inFrameBytes + 3) : l;
+                fl = (float)ReadS24(sptr + i * inFrameBytes) * invInt32;
+                fr = (ch == 2) ? ((float)ReadS24(sptr + i * inFrameBytes + 3) * invInt32) : fl;
             } else {
-                int32_t sl = ((int32_t)sptr[i * inFrameBytes] - 128) << 24;
-                int32_t sr = (ch == 2) ? (((int32_t)sptr[i * inFrameBytes + 1] - 128) << 24) : sl;
-                l = (float)sl;
-                r = (float)sr;
+                fl = (float)(((int32_t)sptr[i * inFrameBytes] - 128) << 24) * invInt32;
+                fr = (ch == 2) ? ((float)(((int32_t)sptr[i * inFrameBytes + 1] - 128) << 24) * invInt32) : fl;
             }
-            int32_t ol = (int32_t)(l * scale);
-            int32_t or_ = (int32_t)(r * scale);
+
+            if (scale > 0.0f) {
+                /* 45 Hz sub-bass protection HPF + +6.5 dB @ 115 Hz low-shelf bass boost + soft limiter */
+                fl = BiquadStep(&g_st.dsp.hpf, 0, fl);
+                fr = BiquadStep(&g_st.dsp.hpf, 1, fr);
+                fl = BiquadStep(&g_st.dsp.shelf, 0, fl);
+                fr = BiquadStep(&g_st.dsp.shelf, 1, fr);
+                fl = SoftLimit(fl * scale);
+                fr = SoftLimit(fr * scale);
+            } else {
+                fl = 0.0f;
+                fr = 0.0f;
+            }
+
+            int32_t ol = (int32_t)(fl * toInt32);
+            int32_t or_ = (int32_t)(fr * toInt32);
             if (ol != 0 || or_ != 0) nonZero = true;
             dst[i * 2]     = ol;
             dst[i * 2 + 1] = or_;
@@ -460,7 +616,7 @@ static void WritePcmLocked(const uint8_t *src, size_t inBytes)
                 if (!g_st.ampsAwake) {
                     WakeAllAmps();
                 }
-            } else if (g_st.ampsAwake && ++g_st.silentBufs >= 45) {
+            } else if (g_st.ampsAwake && ++g_st.silentBufs >= 90) {
                 SleepAllAmps();
                 g_st.silentBufs = 0;
             }
@@ -468,6 +624,117 @@ static void WritePcmLocked(const uint8_t *src, size_t inBytes)
         offsetFrames += chunk;
     }
     DrainDoneBuffers(0);
+}
+
+static void WritePcmLocked(const uint8_t *src, size_t inBytes)
+{
+    WritePcmExLocked(src, inBytes, g_st.sampleRate, g_st.channels, g_st.format);
+}
+
+static int CreateSharedMemFd(const char *name, size_t size)
+{
+    int fd = -1;
+#ifdef __NR_memfd_create
+    fd = (int)syscall(__NR_memfd_create, name, 0u);
+#endif
+    if (fd < 0) {
+        return -1;
+    }
+    if (ftruncate(fd, (off_t)size) < 0) {
+        close(fd);
+        return -1;
+    }
+    return fd;
+}
+
+static void *MmapPumpThread(void *arg)
+{
+    (void)arg;
+    struct timespec nextTick;
+    clock_gettime(CLOCK_MONOTONIC, &nextTick);
+
+    uint8_t localBuf[MMAP_TRANSFER_FRAMES * 8]; /* max 32-bit stereo */
+    AUDIO_FUNC_LOGI("SM8850 Fast/MMAP pump thread started (transfer=%{public}u frames)", g_st.mmapTransferFrames);
+
+    while (1) {
+        pthread_mutex_lock(&g_st.mtx);
+        if (!g_st.mmapRunning || g_st.mmapVirt == NULL || g_st.mmapTotalFrames == 0) {
+            pthread_mutex_unlock(&g_st.mtx);
+            break;
+        }
+
+        uint32_t tf = g_st.mmapTransferFrames;
+        uint32_t tot = g_st.mmapTotalFrames;
+        uint32_t sr = g_st.mmapSampleRate ? g_st.mmapSampleRate : 48000;
+        uint32_t ch = (g_st.mmapChannels == 1) ? 1u : 2u;
+        enum AudioFormat fmt = g_st.mmapFormat;
+        size_t fb = FormatBps(fmt) * ch;
+
+        uint32_t frameIdx = (uint32_t)(g_st.mmapFrames % tot);
+        uint32_t firstPart = tot - frameIdx;
+        if (firstPart > tf) firstPart = tf;
+        uint32_t secondPart = tf - firstPart;
+
+        size_t b1 = firstPart * fb;
+        size_t b2 = secondPart * fb;
+        if (b1 + b2 <= sizeof(localBuf)) {
+            memcpy(localBuf, g_st.mmapVirt + frameIdx * fb, b1);
+            if (b2 > 0) {
+                memcpy(localBuf + b1, g_st.mmapVirt, b2);
+            }
+            /* Zero consumed region so stale audio is never replayed if writer pauses */
+            memset(g_st.mmapVirt + frameIdx * fb, 0, b1);
+            if (b2 > 0) {
+                memset(g_st.mmapVirt, 0, b2);
+            }
+            WritePcmExLocked(localBuf, b1 + b2, sr, ch, fmt);
+        }
+        g_st.mmapFrames += tf;
+        pthread_mutex_unlock(&g_st.mtx);
+
+        uint64_t stepNs = ((uint64_t)tf * 1000000000ULL) / (uint64_t)sr;
+        nextTick.tv_nsec += (long)stepNs;
+        while (nextTick.tv_nsec >= 1000000000L) {
+            nextTick.tv_nsec -= 1000000000L;
+            nextTick.tv_sec += 1;
+        }
+        clock_nanosleep(CLOCK_MONOTONIC, TIMER_ABSTIME, &nextTick, NULL);
+    }
+
+    AUDIO_FUNC_LOGI("SM8850 Fast/MMAP pump thread stopped");
+    return NULL;
+}
+
+static void StopMmapPumpLocked(void)
+{
+    if (!g_st.mmapThreadValid) {
+        g_st.mmapRunning = false;
+        return;
+    }
+    g_st.mmapRunning = false;
+    pthread_t th = g_st.mmapThread;
+    g_st.mmapThreadValid = false;
+    pthread_mutex_unlock(&g_st.mtx);
+    pthread_join(th, NULL);
+    pthread_mutex_lock(&g_st.mtx);
+}
+
+static void ReleaseMmapBufferLocked(void)
+{
+    StopMmapPumpLocked();
+    if (g_st.mmapVirt != NULL && g_st.mmapVirt != MAP_FAILED) {
+        munmap(g_st.mmapVirt, g_st.mmapBytes);
+    }
+    g_st.mmapVirt = NULL;
+    g_st.mmapBytes = 0;
+    if (g_st.mmapFd >= 0) {
+        close(g_st.mmapFd);
+        g_st.mmapFd = -1;
+    }
+    g_st.mmapTotalFrames = 0;
+    g_st.mmapTransferFrames = 0;
+    g_st.mmapFrames = 0;
+    g_st.mmapHandle = NULL;
 }
 
 __attribute__((visibility("default")))
@@ -502,7 +769,7 @@ int32_t AudioGetAllCardInfo(struct AudioAdapterDescriptor **descs, int32_t *sndC
     (*descs)[0].ports[2].dir = PORT_OUT_IN;
     (*descs)[0].ports[2].portId = 0;
     (*descs)[0].ports[2].portName = strdup("AIOP");
-    AUDIO_FUNC_LOGI("SM8850 AudioGetAllCardInfo returned primary (6x TFA9866 SPF shared bus)");
+    AUDIO_FUNC_LOGI("SM8850 AudioGetAllCardInfo returned primary (6x TFA9866 SPF + Fast MMAP + Bass DSP)");
     return HDF_SUCCESS;
 }
 
@@ -519,6 +786,11 @@ __attribute__((visibility("default")))
 void AudioCloseService(const struct DevHandle *handle)
 {
     if (handle != NULL) {
+        pthread_mutex_lock(&g_st.mtx);
+        if (handle == g_st.mmapHandle) {
+            ReleaseMmapBufferLocked();
+        }
+        pthread_mutex_unlock(&g_st.mtx);
         OsalMemFree((void *)handle);
     }
 }
@@ -527,43 +799,138 @@ __attribute__((visibility("default")))
 int32_t AudioInterfaceLibModeRender(
     const struct DevHandle *handle, struct AudioHwRenderParam *handleData, int cmdId)
 {
-    (void)handle;
     if (handleData == NULL) {
         return HDF_ERR_INVALID_PARAM;
     }
 
     pthread_mutex_lock(&g_st.mtx);
     int32_t ret = HDF_SUCCESS;
+    bool isMmap = (handle != NULL && handle == g_st.mmapHandle) ||
+                  (handleData->frameRenderMode.attrs.type == AUDIO_MMAP_NOIRQ);
+
     switch (cmdId) {
         case AUDIO_DRV_PCM_IOCTRL_RENDER_OPEN:
-            g_st.opened = true;
-            g_st.paused = false;
-            g_st.totalFrames = 0;
-            AUDIO_FUNC_LOGI("SM8850 RENDER_OPEN");
+            if (handleData->frameRenderMode.attrs.type == AUDIO_MMAP_NOIRQ) {
+                g_st.mmapHandle = handle;
+                g_st.mmapFrames = 0;
+                AUDIO_FUNC_LOGI("SM8850 RENDER_OPEN (FAST/MMAP handle=%{public}p)", handle);
+            } else {
+                g_st.normalOpenCount++;
+                g_st.paused = false;
+                g_st.totalFrames = 0;
+                AUDIO_FUNC_LOGI("SM8850 RENDER_OPEN (normal cnt=%{public}d)", g_st.normalOpenCount);
+            }
             break;
 
         case AUDIO_DRV_PCM_IOCTL_HW_PARAMS:
-            g_st.sampleRate = handleData->frameRenderMode.attrs.sampleRate ?
-                              handleData->frameRenderMode.attrs.sampleRate : 48000;
-            g_st.channels   = handleData->frameRenderMode.attrs.channelCount ?
-                              handleData->frameRenderMode.attrs.channelCount : 2;
-            g_st.format     = handleData->frameRenderMode.attrs.format;
-            AUDIO_FUNC_LOGI("SM8850 HW_PARAMS rate=%{public}u ch=%{public}u fmt=%{public}d",
-                            g_st.sampleRate, g_st.channels, g_st.format);
+            if (isMmap) {
+                g_st.mmapSampleRate = handleData->frameRenderMode.attrs.sampleRate ?
+                                      handleData->frameRenderMode.attrs.sampleRate : 48000;
+                g_st.mmapChannels   = handleData->frameRenderMode.attrs.channelCount ?
+                                      handleData->frameRenderMode.attrs.channelCount : 2;
+                g_st.mmapFormat     = handleData->frameRenderMode.attrs.format;
+                AUDIO_FUNC_LOGI("SM8850 MMAP HW_PARAMS rate=%{public}u ch=%{public}u fmt=%{public}d",
+                                g_st.mmapSampleRate, g_st.mmapChannels, g_st.mmapFormat);
+            } else {
+                g_st.sampleRate = handleData->frameRenderMode.attrs.sampleRate ?
+                                  handleData->frameRenderMode.attrs.sampleRate : 48000;
+                g_st.channels   = handleData->frameRenderMode.attrs.channelCount ?
+                                  handleData->frameRenderMode.attrs.channelCount : 2;
+                g_st.format     = handleData->frameRenderMode.attrs.format;
+                AUDIO_FUNC_LOGI("SM8850 HW_PARAMS rate=%{public}u ch=%{public}u fmt=%{public}d",
+                                g_st.sampleRate, g_st.channels, g_st.format);
+            }
             break;
 
         case AUDIO_DRV_PCM_IOCTL_PREPARE:
             break;
 
+        case AUDIO_DRV_PCM_IOCTL_MMAP_BUFFER: {
+            ReleaseMmapBufferLocked();
+            g_st.mmapHandle = handle;
+            uint32_t sr = handleData->frameRenderMode.attrs.sampleRate ?
+                          handleData->frameRenderMode.attrs.sampleRate : 48000;
+            uint32_t ch = handleData->frameRenderMode.attrs.channelCount ?
+                          handleData->frameRenderMode.attrs.channelCount : 2;
+            enum AudioFormat fmt = handleData->frameRenderMode.attrs.format;
+            size_t fb = FormatBps(fmt) * ((ch == 1) ? 1u : 2u);
+
+            uint32_t totalFrames = MMAP_TOTAL_FRAMES;
+            if (handleData->frameRenderMode.mmapBufDesc.totalBufferFrames >= (int32_t)MMAP_TRANSFER_FRAMES * 2) {
+                totalFrames = (uint32_t)handleData->frameRenderMode.mmapBufDesc.totalBufferFrames;
+                /* Round to multiple of MMAP_TRANSFER_FRAMES */
+                totalFrames = ((totalFrames + MMAP_TRANSFER_FRAMES - 1) / MMAP_TRANSFER_FRAMES) * MMAP_TRANSFER_FRAMES;
+            }
+            size_t totalBytes = (size_t)totalFrames * fb;
+            int fd = CreateSharedMemFd("sm8850_fast_mmap", totalBytes);
+            if (fd < 0) {
+                AUDIO_FUNC_LOGE("SM8850 MMAP_BUFFER memfd_create failed errno=%{public}d", errno);
+                ret = HDF_FAILURE;
+                break;
+            }
+            uint8_t *virt = (uint8_t *)mmap(NULL, totalBytes, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+            if (virt == MAP_FAILED) {
+                close(fd);
+                AUDIO_FUNC_LOGE("SM8850 MMAP_BUFFER mmap failed errno=%{public}d", errno);
+                ret = HDF_FAILURE;
+                break;
+            }
+            memset(virt, 0, totalBytes);
+            int dupFd = dup(fd);
+            if (dupFd < 0) {
+                munmap(virt, totalBytes);
+                close(fd);
+                ret = HDF_FAILURE;
+                break;
+            }
+
+            g_st.mmapFd = fd;
+            g_st.mmapVirt = virt;
+            g_st.mmapBytes = totalBytes;
+            g_st.mmapTotalFrames = totalFrames;
+            g_st.mmapTransferFrames = MMAP_TRANSFER_FRAMES;
+            g_st.mmapSampleRate = sr;
+            g_st.mmapChannels = ch;
+            g_st.mmapFormat = fmt;
+            g_st.mmapFrames = 0;
+
+            handleData->frameRenderMode.mmapBufDesc.memoryAddress = NULL;
+            handleData->frameRenderMode.mmapBufDesc.memoryFd = dupFd;
+            handleData->frameRenderMode.mmapBufDesc.totalBufferFrames = (int32_t)totalFrames;
+            handleData->frameRenderMode.mmapBufDesc.transferFrameSize = (int32_t)MMAP_TRANSFER_FRAMES;
+            handleData->frameRenderMode.mmapBufDesc.isShareable = 1;
+            handleData->frameRenderMode.mmapBufDesc.offset = 0;
+            handleData->frameRenderMode.mmapBufDesc.syncInfoSize = 0;
+            AUDIO_FUNC_LOGI("SM8850 MMAP_BUFFER ok fd=%{public}d frames=%{public}u transfer=%{public}u bytes=%{public}zu",
+                            dupFd, totalFrames, MMAP_TRANSFER_FRAMES, totalBytes);
+            break;
+        }
+
+        case AUDIO_DRV_PCM_IOCTL_MMAP_POSITION:
+            handleData->frameRenderMode.frames = g_st.mmapFrames;
+            break;
+
         case AUDIO_DRV_PCM_IOCTRL_START:
             g_st.paused = false;
-            ret = StartSpfLocked() ? HDF_SUCCESS : HDF_FAILURE;
+            if (!StartSpfLocked()) {
+                ret = HDF_FAILURE;
+                break;
+            }
+            if (isMmap && g_st.mmapVirt != NULL && !g_st.mmapThreadValid) {
+                g_st.mmapRunning = true;
+                if (pthread_create(&g_st.mmapThread, NULL, MmapPumpThread, NULL) == 0) {
+                    g_st.mmapThreadValid = true;
+                } else {
+                    g_st.mmapRunning = false;
+                    ret = HDF_FAILURE;
+                }
+            }
             break;
 
         case AUDIO_DRV_PCM_IOCTL_WRITE: {
             size_t bytes = (size_t)handleData->frameRenderMode.bufferSize;
             if (bytes == 0 && handleData->frameRenderMode.bufferFrameSize > 0) {
-                size_t bps = (g_st.format == AUDIO_FORMAT_TYPE_PCM_32_BIT) ? 4 : 2;
+                size_t bps = FormatBps(g_st.format);
                 bytes = (size_t)handleData->frameRenderMode.bufferFrameSize *
                         bps * (g_st.channels ? g_st.channels : 2);
             }
@@ -573,18 +940,39 @@ int32_t AudioInterfaceLibModeRender(
         }
 
         case AUDIO_DRV_PCM_IOCTRL_STOP:
-            StopSpfLocked();
+            if (isMmap) {
+                StopMmapPumpLocked();
+                if (g_st.normalOpenCount <= 0) {
+                    StopSpfLocked();
+                }
+            } else {
+                if (!g_st.mmapRunning) {
+                    StopSpfLocked();
+                }
+            }
             break;
 
         case AUDIO_DRV_PCM_IOCTRL_RENDER_CLOSE:
-            StopSpfLocked();
-            g_st.opened = false;
-            AUDIO_FUNC_LOGI("SM8850 RENDER_CLOSE");
+            if (isMmap) {
+                ReleaseMmapBufferLocked();
+                if (g_st.normalOpenCount <= 0) {
+                    StopSpfLocked();
+                }
+                AUDIO_FUNC_LOGI("SM8850 RENDER_CLOSE (FAST/MMAP)");
+            } else {
+                if (g_st.normalOpenCount > 0) {
+                    g_st.normalOpenCount--;
+                }
+                if (g_st.normalOpenCount <= 0 && !g_st.mmapRunning) {
+                    StopSpfLocked();
+                }
+                AUDIO_FUNC_LOGI("SM8850 RENDER_CLOSE (normal cnt=%{public}d)", g_st.normalOpenCount);
+            }
             break;
 
         case AUDIODRV_CTL_IOCTL_PAUSE_WRITE:
             g_st.paused = handleData->renderMode.ctlParam.pause;
-            if (g_st.paused) {
+            if (g_st.paused && !g_st.mmapRunning) {
                 SleepAllAmps();
             }
             break;
