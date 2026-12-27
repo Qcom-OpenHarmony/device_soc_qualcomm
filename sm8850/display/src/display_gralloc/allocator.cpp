@@ -89,11 +89,16 @@ uint32_t Allocator::UpdatePixelInfo(BufferInfo &bufferInfo)
 
 int32_t Allocator::UpdateRGBStrideAndSize(BufferInfo &bufferInfo)
 {
+    /* Adreno 840 CCU/GMEM tile writeback requires 16-row height padding on RGB surfaces
+     * to prevent +8..16KB out-of-bounds GPU page faults on non-16-aligned WebView/UI heights.
+     * Keep YUV height alignment (2) untouched in UpdateYuvStrideAndSize() so NV12 UV offsets stay exact.
+     */
+    constexpr uint32_t RGB_HEIGHT_ALIGN = 16;
     bufferInfo.widthStride_ = AlignUp(bufferInfo.width_, WIDTH_ALIGN);
     bufferInfo.heightStride_ = (static_cast<int32_t>(bufferInfo.format_) == 38 && bufferInfo.height_ == 1)
                                    ? 1
-                                   : AlignUp(bufferInfo.height_, HEIGHT_ALIGN);
-    bufferInfo.size_ = bufferInfo.widthStride_ * bufferInfo.heightStride_ * bufferInfo.bytesPerPixel_;
+                                   : AlignUp(bufferInfo.height_, RGB_HEIGHT_ALIGN);
+    bufferInfo.size_ = AlignUp(bufferInfo.widthStride_ * bufferInfo.heightStride_ * bufferInfo.bytesPerPixel_, 4096U);
     return DISPLAY_SUCCESS;
 }
 
