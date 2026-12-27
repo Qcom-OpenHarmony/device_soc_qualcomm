@@ -87,9 +87,26 @@ namespace {
 constexpr unsigned int kBtCmdPwrCtrl       = 0xbfad;
 constexpr unsigned int kGeniTiocPmGet      = 0x54ED;
 constexpr unsigned int kGeniTiocPmPut      = 0x54EE;
+constexpr unsigned int kTiocGets2          = 0x802c542aU;
+constexpr unsigned int kTiocSets2          = 0x402c542bU;
+constexpr uint32_t     kBother             = 0010000U;
+constexpr uint32_t     kCbaud              = 0010017U;
+constexpr uint32_t     kHighBaud           = 3200000U;
+constexpr uint8_t      kQcaBaudHigh        = 0x11;
 constexpr size_t       kMaxTlvSeg          = 243;
 constexpr const char  *kBtPowerDev         = "/dev/btpower";
 constexpr const char  *kBtUartDev          = "/dev/ttyHS0";
+
+struct KernelTermios2 {
+    uint32_t c_iflag;
+    uint32_t c_oflag;
+    uint32_t c_cflag;
+    uint32_t c_lflag;
+    uint8_t  c_line;
+    uint8_t  c_cc[19];
+    uint32_t c_ispeed;
+    uint32_t c_ospeed;
+};
 
 const BtVendorCallbacksT *g_cb = nullptr;
 uint8_t g_bdaddr[6] = { 0x35, 0xd4, 0x74, 0x4c, 0x1a, 0x02 };
@@ -99,24 +116,26 @@ bool g_fwLoaded = false;
 
 int SetUartBaud(int fd, unsigned int baud, bool flowCtrl)
 {
-    (void)baud;
-    struct termios tio {};
-    if (tcgetattr(fd, &tio) < 0) {
+    KernelTermios2 t2 {};
+    if (ioctl(fd, kTiocGets2, &t2) < 0) {
         return -1;
     }
-    cfmakeraw(&tio);
-    tio.c_cflag |= (CS8 | CLOCAL | CREAD);
-    tio.c_cflag &= ~(PARENB | CSTOPB);
+    t2.c_cflag &= ~kCbaud;
+    t2.c_cflag |= (kBother | CS8 | CLOCAL | CREAD);
+    t2.c_cflag &= ~(PARENB | CSTOPB);
     if (flowCtrl) {
-        tio.c_cflag |= CRTSCTS;
+        t2.c_cflag |= CRTSCTS;
     } else {
-        tio.c_cflag &= ~CRTSCTS;
+        t2.c_cflag &= ~CRTSCTS;
     }
-    cfsetispeed(&tio, B115200);
-    cfsetospeed(&tio, B115200);
-    tio.c_cc[VMIN] = 1;
-    tio.c_cc[VTIME] = 0;
-    return tcsetattr(fd, TCSANOW, &tio);
+    t2.c_iflag = 0;
+    t2.c_oflag = 0;
+    t2.c_lflag = 0;
+    t2.c_cc[VMIN] = 1;
+    t2.c_cc[VTIME] = 0;
+    t2.c_ispeed = baud;
+    t2.c_ospeed = baud;
+    return ioctl(fd, kTiocSets2, &t2);
 }
 
 int WriteExact(int fd, const uint8_t *buf, size_t len)
@@ -241,7 +260,7 @@ bool DownloadTlv(int fd, const char *primaryPath, const char *fallbackPath, bool
                 }
                 if (tagId == 17 && tagLen >= 3) {
                     td[0] &= ~0x80; // Disable software IBS (standard H4)
-                    td[1] = 0x00;   // 115200 bps
+                    td[1] = kQcaBaudHigh; // High-speed UART for stutter-free A2DP
                 } else if (tagId == 27 && tagLen >= 1) {
                     td[0] &= ~0x01; // Disable deep sleep
                 } else if (tagId == 2 && tagLen == 6) {
@@ -299,6 +318,18 @@ bool CheckControllerAlreadyBooted(int fd)
     int n = ReadH4Event(fd, evt, sizeof(evt), 250);
     // HCI_READ_LOCAL_VERSION CC: 04 0e 0c 01 01 10 00 <hci_ver=0x0e> ...
     if (n >= 14 && evt[1] == 0x0E && evt[4] == 0x01 && evt[5] == 0x10 && evt[6] == 0x00 && evt[7] >= 0x0C) {
+        // Verify controller BD_ADDR matches g_bdaddr from VendorInit; if not (e.g. prewarmed
+        // with default MAC), force a 2.4s 3.2 Mbps reload so bonded devices' link keys match!
+        const uint8_t bdCmd[] = { 0x01, 0x09, 0x10, 0x00 };
+        if (WriteExact(fd, bdCmd, sizeof(bdCmd)) == 0) {
+            int bn = ReadH4Event(fd, evt, sizeof(evt), 300);
+            if (bn >= 13 && evt[1] == 0x0E && evt[4] == 0x09 && evt[5] == 0x10 && evt[6] == 0x00) {
+                if (memcmp(evt + 7, g_bdaddr, 6) != 0) {
+                    HDF_LOGI("SM8850 BT BD_ADDR mismatch on warm controller, reloading FW at 3.2M");
+                    return false;
+                }
+            }
+        }
         HDF_LOGI("SM8850 BT Brahma already booted (HCI ver=0x%{public}02x), fast reset!", evt[7]);
         const uint8_t rstCmd[] = { 0x01, 0x03, 0x0C, 0x00 };
         WriteExact(fd, rstCmd, sizeof(rstCmd));
@@ -309,37 +340,100 @@ bool CheckControllerAlreadyBooted(int fd)
     return false;
 }
 
+void SetUartFlow(int fd, bool enable)
+{
+    int flags = 0;
+    if (ioctl(fd, TIOCMGET, &flags) < 0) {
+        return;
+    }
+    if (enable) {
+        flags |= TIOCM_RTS;
+    } else {
+        flags &= ~TIOCM_RTS;
+    }
+    ioctl(fd, TIOCMSET, &flags);
+}
+
+bool SetPeriBaudRate(int fd, uint32_t baud, uint8_t qcaCode)
+{
+    // WCN7880 / Brahma 2.0 / Ganges 2.0 PERI core owns the HS-UART.
+    // QTI PeriPatchDLManager::SetPeriBaudRateReq uses 7-byte PERI packet:
+    //   31 00 F1 FF 02 02 <baud_code>
+    // with RTS deasserted (TIOCM_RTS off) during switch, then reasserted.
+    const uint8_t periBaudCmd[] = { 0x31, 0x00, 0xF1, 0xFF, 0x02, 0x02, qcaCode };
+    SetUartFlow(fd, false);
+    if (WriteExact(fd, periBaudCmd, sizeof(periBaudCmd)) < 0) {
+        SetUartFlow(fd, true);
+        return false;
+    }
+    usleep(20000);
+    tcdrain(fd);
+    if (SetUartBaud(fd, baud, true) < 0) {
+        SetUartFlow(fd, true);
+        return false;
+    }
+    SetUartFlow(fd, true);
+
+    // Drain 11-byte PERI response (34 00 ff 07 f0 01 01 f1 ff 01 02)
+    uint8_t rsp[32];
+    int got = 0;
+    while (got < static_cast<int>(sizeof(rsp))) {
+        struct pollfd pfd { fd, POLLIN, 0 };
+        if (poll(&pfd, 1, got == 0 ? 300 : 20) <= 0) {
+            break;
+        }
+        ssize_t r = read(fd, rsp + got, sizeof(rsp) - got);
+        if (r <= 0) {
+            break;
+        }
+        got += static_cast<int>(r);
+    }
+    if (got < 4 || rsp[0] != 0x34) {
+        HDF_LOGE("SM8850 BT PERI baud switch to %{public}u failed (got=%{public}d)", baud, got);
+        return false;
+    }
+    HDF_LOGI("SM8850 BT PERI UART switched to %{public}u bps (rsp=%{public}dB)", baud, got);
+    return true;
+}
+
 bool BootBrahmaFirmware(int fd)
 {
     uint8_t evt[260];
+    SetUartBaud(fd, 115200, true);
+    SetUartFlow(fd, true);
     tcflush(fd, TCIOFLUSH);
 
-    // 1. GET_SOC_VERSION
+    // 1. GET_SOC_VERSION at 115200
     const uint8_t verCmd[] = { 0x01, 0x00, 0xFC, 0x01, 0x19 };
     if (WriteExact(fd, verCmd, sizeof(verCmd)) < 0 || ReadH4Event(fd, evt, sizeof(evt), 1500) < 0) {
         HDF_LOGE("SM8850 BT GET_SOC_VERSION failed");
         return false;
     }
 
-    // 2. EDL_PATCH_CONFIG_CMD
+    // 2. Switch WCN7880 PERI UART to high speed before TLV download
+    if (!SetPeriBaudRate(fd, kHighBaud, kQcaBaudHigh)) {
+        return false;
+    }
+
+    // 3. EDL_PATCH_CONFIG_CMD at 3.2 Mbps
     const uint8_t cfgCmd[] = { 0x01, 0x00, 0xFC, 0x05, 0x28, 0x01, 0x00, 0x00, 0x00 };
     if (WriteExact(fd, cfgCmd, sizeof(cfgCmd)) < 0 || ReadH4Event(fd, evt, sizeof(evt), 1500) < 0) {
         HDF_LOGE("SM8850 BT PATCH_CONFIG failed");
         return false;
     }
 
-    // 3. Download Brahma 2.0 TLV firmware & NVM
+    // 4. Download Brahma 2.0 TLV firmware & NVM at 3.2 Mbps (TAG 17 = 0x11 keeps 3.2 Mbps)
     if (!DownloadTlv(fd, "/vendor/bt_firmware/image/brhbtfw20.tlv",
                      "/data/local/tmp/btfw/image/brhbtfw20.tlv", false)) {
         return false;
     }
     if (!DownloadTlv(fd, "/vendor/bt_firmware/image/brhbtnv20.bin",
-                     "/data/local/tmp/btfw/image/brhbtnv20.bin", true)) {
+                     "/vendor/bt_firmware/image/brhbtnv20.b2e", true)) {
         return false;
     }
 
-    // Wait for controller startup event and flush it before HCI_RESET
-    usleep(180000);
+    // Wait for Brahma RAM firmware to boot at 3.2 Mbps
+    usleep(220000);
     tcflush(fd, TCIOFLUSH);
 
     const uint8_t rstCmd[] = { 0x01, 0x03, 0x0C, 0x00 };
@@ -349,7 +443,7 @@ bool BootBrahmaFirmware(int fd)
     for (int i = 0; i < 4; i++) {
         int n = ReadH4Event(fd, evt, sizeof(evt), 1500);
         if (n >= 7 && evt[1] == 0x0E && evt[4] == 0x03 && evt[5] == 0x0C && evt[6] == 0x00) {
-            HDF_LOGI("SM8850 BT Brahma HCI_RESET OK!");
+            HDF_LOGI("SM8850 BT Brahma HCI_RESET OK at %{public}u bps!", kHighBaud);
             tcflush(fd, TCIOFLUSH);
             g_fwLoaded = true;
             return true;
@@ -392,7 +486,7 @@ int VendorOp(BtOpcodeT opcode, void *param)
                 bool alive = false;
                 if (u >= 0) {
                     ioctl(u, kGeniTiocPmGet);
-                    SetUartBaud(u, 115200, true);
+                    SetUartBaud(u, kHighBaud, true);
                     alive = CheckControllerAlreadyBooted(u);
                     ioctl(u, kGeniTiocPmPut);
                     close(u);
@@ -428,7 +522,7 @@ int VendorOp(BtOpcodeT opcode, void *param)
                 return -1;
             }
             ioctl(g_uartFd, kGeniTiocPmGet);
-            SetUartBaud(g_uartFd, 115200, true);
+            SetUartBaud(g_uartFd, kHighBaud, true);
             if (!CheckControllerAlreadyBooted(g_uartFd)) {
                 if (g_pwrFd >= 0) {
                     ioctl(g_pwrFd, kBtCmdPwrCtrl, 0);
