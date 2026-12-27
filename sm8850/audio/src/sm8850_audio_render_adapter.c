@@ -60,6 +60,10 @@
 #define MMAP_TRANSFER_FRAMES    120u
 #define MMAP_TOTAL_FRAMES       960u
 
+/* Concurrent normal + fast software mixer ring (4096 stereo float frames = 85.3 ms @ 48 kHz) */
+#define NORMAL_MIX_RING_FRAMES  4096u
+#define NORMAL_MIX_RING_MASK    (NORMAL_MIX_RING_FRAMES - 1u)
+
 static const char *const g_leftAmps[3]  = { "0-0034",  "0-0036",  "0-0037" };
 static const char *const g_rightAmps[3] = { "22-0034", "22-0036", "22-0037" };
 
@@ -115,6 +119,11 @@ struct Sm8850AudioState {
     bool mmapRunning;
     bool mmapThreadValid;
     pthread_t mmapThread;
+
+    /* Concurrent normal-stream mixer ring when Fast/MMAP pump is active */
+    float normalMixBuf[NORMAL_MIX_RING_FRAMES * 2];
+    uint32_t normalMixHead;
+    uint32_t normalMixTail;
 
     /* Tablet bass enhancement DSP */
     struct BassDsp dsp;
@@ -525,8 +534,35 @@ static size_t FormatBps(enum AudioFormat fmt)
     return 2;
 }
 
+static inline void DecodeSampleFrame(const uint8_t *p, uint32_t ch, size_t bps, float *fl, float *fr)
+{
+    const float invInt32 = 1.0f / 2147483648.0f;
+    if (bps == 2) {
+        int16_t sl = 0, sr = 0;
+        memcpy(&sl, p, 2);
+        if (ch == 2) memcpy(&sr, p + 2, 2);
+        else sr = sl;
+        *fl = (float)sl * (1.0f / 32768.0f);
+        *fr = (float)sr * (1.0f / 32768.0f);
+    } else if (bps == 4) {
+        int32_t sl = 0, sr = 0;
+        memcpy(&sl, p, 4);
+        if (ch == 2) memcpy(&sr, p + 4, 4);
+        else sr = sl;
+        *fl = (float)sl * invInt32;
+        *fr = (float)sr * invInt32;
+    } else if (bps == 3) {
+        *fl = (float)ReadS24(p) * invInt32;
+        *fr = (ch == 2) ? ((float)ReadS24(p + 3) * invInt32) : *fl;
+    } else {
+        *fl = (float)(((int32_t)p[0] - 128) << 24) * invInt32;
+        *fr = (ch == 2) ? ((float)(((int32_t)p[1] - 128) << 24) * invInt32) : *fl;
+    }
+}
+
 static void WritePcmExLocked(const uint8_t *src, size_t inBytes,
-                             uint32_t sampleRate, uint32_t channels, enum AudioFormat format)
+                             uint32_t sampleRate, uint32_t channels, enum AudioFormat format,
+                             bool mixNormal)
 {
     if (!src || inBytes == 0) return;
     if (!g_st.started && !StartSpfLocked()) return;
@@ -547,7 +583,6 @@ static void WritePcmExLocked(const uint8_t *src, size_t inBytes,
         scale = v * v * 0.85f;
     }
 
-    const float invInt32 = 1.0f / 2147483648.0f;
     const float toInt32  = 2147483647.0f;
     const size_t maxOutFrames = PERIOD_BYTES / 8;
     size_t offsetFrames = 0;
@@ -568,26 +603,12 @@ static void WritePcmExLocked(const uint8_t *src, size_t inBytes,
         bool nonZero = false;
         for (size_t i = 0; i < chunk; i++) {
             float fl = 0.0f, fr = 0.0f;
-            if (bps == 2) {
-                int16_t sl = 0, sr = 0;
-                memcpy(&sl, sptr + i * inFrameBytes, 2);
-                if (ch == 2) memcpy(&sr, sptr + i * inFrameBytes + 2, 2);
-                else sr = sl;
-                fl = (float)sl * (1.0f / 32768.0f);
-                fr = (float)sr * (1.0f / 32768.0f);
-            } else if (bps == 4) {
-                int32_t sl = 0, sr = 0;
-                memcpy(&sl, sptr + i * inFrameBytes, 4);
-                if (ch == 2) memcpy(&sr, sptr + i * inFrameBytes + 4, 4);
-                else sr = sl;
-                fl = (float)sl * invInt32;
-                fr = (float)sr * invInt32;
-            } else if (bps == 3) {
-                fl = (float)ReadS24(sptr + i * inFrameBytes) * invInt32;
-                fr = (ch == 2) ? ((float)ReadS24(sptr + i * inFrameBytes + 3) * invInt32) : fl;
-            } else {
-                fl = (float)(((int32_t)sptr[i * inFrameBytes] - 128) << 24) * invInt32;
-                fr = (ch == 2) ? ((float)(((int32_t)sptr[i * inFrameBytes + 1] - 128) << 24) * invInt32) : fl;
+            DecodeSampleFrame(sptr + i * inFrameBytes, ch, bps, &fl, &fr);
+
+            if (mixNormal && g_st.normalMixTail != g_st.normalMixHead) {
+                uint32_t idx = (g_st.normalMixTail++ & NORMAL_MIX_RING_MASK) * 2u;
+                fl += g_st.normalMixBuf[idx];
+                fr += g_st.normalMixBuf[idx + 1u];
             }
 
             if (scale > 0.0f) {
@@ -628,9 +649,49 @@ static void WritePcmExLocked(const uint8_t *src, size_t inBytes,
     DrainDoneBuffers(0);
 }
 
+static void PushNormalMixLocked(const uint8_t *src, size_t inBytes)
+{
+    if (!src || inBytes == 0) return;
+    uint32_t ch = (g_st.channels == 1) ? 1u : 2u;
+    size_t bps = FormatBps(g_st.format);
+    size_t inFrameBytes = bps * ch;
+    size_t frames = inBytes / inFrameBytes;
+    if (frames == 0) return;
+
+    uint32_t sr = g_st.sampleRate ? g_st.sampleRate : 48000;
+    for (size_t i = 0; i < frames; i++) {
+        uint32_t used = g_st.normalMixHead - g_st.normalMixTail;
+        if (used >= NORMAL_MIX_RING_FRAMES - 1u) {
+            /* Drop oldest frame if producer outruns 85ms ring */
+            g_st.normalMixTail++;
+        }
+        float fl = 0.0f, fr = 0.0f;
+        DecodeSampleFrame(src + i * inFrameBytes, ch, bps, &fl, &fr);
+        uint32_t idx = (g_st.normalMixHead++ & NORMAL_MIX_RING_MASK) * 2u;
+        g_st.normalMixBuf[idx] = fl;
+        g_st.normalMixBuf[idx + 1u] = fr;
+    }
+    g_st.totalFrames += frames;
+
+    /* Gently pace normal writer to ~20-40ms ahead of MmapPumpThread so Browser stays 48kHz-synced */
+    uint32_t queued = g_st.normalMixHead - g_st.normalMixTail;
+    if (queued > 1440u) {
+        uint32_t excess = queued - 960u;
+        uint32_t sleepUs = (uint32_t)(((uint64_t)excess * 1000000ULL) / sr);
+        if (sleepUs > 25000u) sleepUs = 25000u;
+        pthread_mutex_unlock(&g_st.mtx);
+        usleep(sleepUs);
+        pthread_mutex_lock(&g_st.mtx);
+    }
+}
+
 static void WritePcmLocked(const uint8_t *src, size_t inBytes)
 {
-    WritePcmExLocked(src, inBytes, g_st.sampleRate, g_st.channels, g_st.format);
+    if (g_st.mmapRunning) {
+        PushNormalMixLocked(src, inBytes);
+    } else {
+        WritePcmExLocked(src, inBytes, g_st.sampleRate, g_st.channels, g_st.format, false);
+    }
 }
 
 static int CreateSharedMemFd(const char *name, size_t size)
@@ -704,7 +765,7 @@ static void *MmapPumpThread(void *arg)
             if (b2 > 0) {
                 memset(g_st.mmapVirt, 0, b2);
             }
-            WritePcmExLocked(localBuf, b1 + b2, sr, ch, fmt);
+            WritePcmExLocked(localBuf, b1 + b2, sr, ch, fmt, true);
         }
         pthread_mutex_unlock(&g_st.mtx);
 
@@ -738,6 +799,8 @@ static void StopMmapPumpLocked(void)
 {
     if (!g_st.mmapThreadValid) {
         g_st.mmapRunning = false;
+        g_st.normalMixHead = 0;
+        g_st.normalMixTail = 0;
         return;
     }
     g_st.mmapRunning = false;
@@ -746,6 +809,8 @@ static void StopMmapPumpLocked(void)
     pthread_mutex_unlock(&g_st.mtx);
     pthread_join(th, NULL);
     pthread_mutex_lock(&g_st.mtx);
+    g_st.normalMixHead = 0;
+    g_st.normalMixTail = 0;
 }
 
 static void ReleaseMmapBufferLocked(void)
