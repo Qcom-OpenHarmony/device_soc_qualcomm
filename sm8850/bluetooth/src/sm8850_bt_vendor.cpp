@@ -113,6 +113,7 @@ uint8_t g_bdaddr[6] = { 0x35, 0xd4, 0x74, 0x4c, 0x1a, 0x02 };
 int g_pwrFd = -1;
 int g_uartFd = -1;
 bool g_fwLoaded = false;
+bool g_justPoweredOn = false;
 
 int SetUartBaud(int fd, unsigned int baud, bool flowCtrl)
 {
@@ -141,18 +142,41 @@ int SetUartBaud(int fd, unsigned int baud, bool flowCtrl)
 int WriteExact(int fd, const uint8_t *buf, size_t len)
 {
     size_t sent = 0;
+    int retries = 0;
     while (sent < len) {
         ssize_t w = write(fd, buf + sent, len - sent);
         if (w < 0) {
             if (errno == EAGAIN || errno == EINTR) {
+                if (++retries > 2000) {
+                    return -1;
+                }
                 usleep(1000);
                 continue;
             }
             return -1;
         }
+        retries = 0;
         sent += static_cast<size_t>(w);
     }
     return 0;
+}
+
+void FlushAndCloseUart(int &fd, bool dropFlow = true)
+{
+    if (fd < 0) {
+        return;
+    }
+    // Discard any unsent TX bytes and drop CRTSCTS before close() when the
+    // controller may be powered off (CTS deasserted), so Linux serial_core
+    // tty_wait_until_sent() cannot stall 30s (closing_wait).
+    tcflush(fd, TCIOFLUSH);
+    if (dropFlow) {
+        SetUartBaud(fd, 115200, false);
+        tcflush(fd, TCIOFLUSH);
+    }
+    ioctl(fd, kGeniTiocPmPut);
+    close(fd);
+    fd = -1;
 }
 
 int ReadExact(int fd, uint8_t *buf, size_t len, int timeoutMs)
@@ -315,7 +339,7 @@ bool CheckControllerAlreadyBooted(int fd)
     if (WriteExact(fd, lverCmd, sizeof(lverCmd)) < 0) {
         return false;
     }
-    int n = ReadH4Event(fd, evt, sizeof(evt), 250);
+    int n = ReadH4Event(fd, evt, sizeof(evt), 150);
     // HCI_READ_LOCAL_VERSION CC: 04 0e 0c 01 01 10 00 <hci_ver=0x0e> ...
     if (n >= 14 && evt[1] == 0x0E && evt[4] == 0x01 && evt[5] == 0x10 && evt[6] == 0x00 && evt[7] >= 0x0C) {
         // Verify controller BD_ADDR matches g_bdaddr from VendorInit; if not (e.g. prewarmed
@@ -326,6 +350,7 @@ bool CheckControllerAlreadyBooted(int fd)
             if (bn >= 13 && evt[1] == 0x0E && evt[4] == 0x09 && evt[5] == 0x10 && evt[6] == 0x00) {
                 if (memcmp(evt + 7, g_bdaddr, 6) != 0) {
                     HDF_LOGI("SM8850 BT BD_ADDR mismatch on warm controller, reloading FW at 3.2M");
+                    tcflush(fd, TCIOFLUSH);
                     return false;
                 }
             }
@@ -337,6 +362,7 @@ bool CheckControllerAlreadyBooted(int fd)
         tcflush(fd, TCIOFLUSH);
         return true;
     }
+    tcflush(fd, TCIOFLUSH);
     return false;
 }
 
@@ -473,6 +499,7 @@ int VendorOp(BtOpcodeT opcode, void *param)
 {
     switch (opcode) {
         case BT_OP_POWER_ON: {
+            g_justPoweredOn = false;
             if (g_pwrFd < 0) {
                 g_pwrFd = open(kBtPowerDev, O_RDWR);
             }
@@ -481,15 +508,16 @@ int VendorOp(BtOpcodeT opcode, void *param)
                 return -1;
             }
             if (!g_fwLoaded) {
-                // Only hard power-cycle if not already pre-warmed
-                int u = open(kBtUartDev, O_RDWR | O_NOCTTY);
+                // Only hard power-cycle if not already pre-warmed.
+                // Open O_NONBLOCK and FlushAndCloseUart() so a powered-off controller
+                // (CTS deasserted) can never stall close() for 30s in tty_wait_until_sent().
+                int u = open(kBtUartDev, O_RDWR | O_NOCTTY | O_NONBLOCK);
                 bool alive = false;
                 if (u >= 0) {
                     ioctl(u, kGeniTiocPmGet);
                     SetUartBaud(u, kHighBaud, true);
                     alive = CheckControllerAlreadyBooted(u);
-                    ioctl(u, kGeniTiocPmPut);
-                    close(u);
+                    FlushAndCloseUart(u, !alive);
                 }
                 if (alive) {
                     g_fwLoaded = true;
@@ -498,6 +526,7 @@ int VendorOp(BtOpcodeT opcode, void *param)
                     usleep(60000);
                     ioctl(g_pwrFd, kBtCmdPwrCtrl, 1);
                     usleep(160000);
+                    g_justPoweredOn = true;
                 }
             }
             return 0;
@@ -511,31 +540,34 @@ int VendorOp(BtOpcodeT opcode, void *param)
             if (!fdArray) {
                 return -1;
             }
-            if (g_uartFd >= 0) {
-                ioctl(g_uartFd, kGeniTiocPmPut);
-                close(g_uartFd);
-                g_uartFd = -1;
-            }
-            g_uartFd = open(kBtUartDev, O_RDWR | O_NOCTTY);
+            FlushAndCloseUart(g_uartFd);
+            g_uartFd = open(kBtUartDev, O_RDWR | O_NOCTTY | O_NONBLOCK);
             if (g_uartFd < 0) {
                 HDF_LOGE("SM8850 BT open %{public}s failed errno=%{public}d", kBtUartDev, errno);
                 return -1;
             }
             ioctl(g_uartFd, kGeniTiocPmGet);
             SetUartBaud(g_uartFd, kHighBaud, true);
-            if (!CheckControllerAlreadyBooted(g_uartFd)) {
+            bool needBoot = g_justPoweredOn;
+            g_justPoweredOn = false;
+            if (!needBoot && !CheckControllerAlreadyBooted(g_uartFd)) {
                 if (g_pwrFd >= 0) {
                     ioctl(g_pwrFd, kBtCmdPwrCtrl, 0);
                     usleep(60000);
                     ioctl(g_pwrFd, kBtCmdPwrCtrl, 1);
                     usleep(160000);
                 }
+                needBoot = true;
+            }
+            if (needBoot) {
                 if (!BootBrahmaFirmware(g_uartFd)) {
-                    ioctl(g_uartFd, kGeniTiocPmPut);
-                    close(g_uartFd);
-                    g_uartFd = -1;
+                    FlushAndCloseUart(g_uartFd);
                     return -1;
                 }
+            }
+            int fl = fcntl(g_uartFd, F_GETFL, 0);
+            if (fl >= 0 && (fl & O_NONBLOCK)) {
+                fcntl(g_uartFd, F_SETFL, fl & ~O_NONBLOCK);
             }
             fdArray[0] = g_uartFd;
             return 1;
@@ -545,9 +577,7 @@ int VendorOp(BtOpcodeT opcode, void *param)
                 const uint8_t rstCmd[] = { 0x01, 0x03, 0x0C, 0x00 };
                 WriteExact(g_uartFd, rstCmd, sizeof(rstCmd));
                 usleep(50000);
-                ioctl(g_uartFd, kGeniTiocPmPut);
-                close(g_uartFd);
-                g_uartFd = -1;
+                FlushAndCloseUart(g_uartFd, false);
             }
             return 0;
         }
@@ -584,16 +614,13 @@ int VendorOp(BtOpcodeT opcode, void *param)
 
 void VendorClose(void)
 {
-    if (g_uartFd >= 0) {
-        ioctl(g_uartFd, kGeniTiocPmPut);
-        close(g_uartFd);
-        g_uartFd = -1;
-    }
+    FlushAndCloseUart(g_uartFd);
     if (g_pwrFd >= 0) {
         close(g_pwrFd);
         g_pwrFd = -1;
     }
     g_cb = nullptr;
+    g_justPoweredOn = false;
 }
 
 } // namespace
