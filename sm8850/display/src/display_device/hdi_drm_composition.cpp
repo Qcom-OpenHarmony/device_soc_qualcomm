@@ -318,62 +318,77 @@ bool HdiDrmComposition::ValidateLayerForDevice(HdiLayer* layer)
 {
     bool dimesionNeedSplit = false;
 
-    if (!layer || !layer->GetCurrentBuffer()) {
+    if (!layer) {
         DISPLAY_LOGD("layer is null");
         return false;
     }
 
-    if (!RotationValidate(layer)) {
-        DISPLAY_LOGD("RotationValidate failed");
+    const bool isPendingClientTarget = (layer == mClientLayer && layer->GetCurrentBuffer() == nullptr);
+    if (!isPendingClientTarget && !layer->GetCurrentBuffer()) {
+        DISPLAY_LOGD("layer buffer is null");
         return false;
     }
 
-    if (!BlendValidate(layer)) {
-        DISPLAY_LOGD("BlendValidate failed");
-        return false;
-    }
+    bool needSplit = false;
+    bool needScaler = false;
+    int32_t layerFormat = PIXEL_FMT_RGBA_8888;
 
-    if (!DimensionValidate(layer, dimesionNeedSplit)) {
-        if (dimesionNeedSplit) {
-            if (!DimensionValidate(layer, dimesionNeedSplit)) {
-                DISPLAY_LOGD("DimensionValidate failed");
+    if (isPendingClientTarget) {
+        needSplit = (mDisplayWidth > 2048);
+    } else {
+        layerFormat = layer->GetCurrentBuffer()->GetFormat();
+        if (!RotationValidate(layer)) {
+            DISPLAY_LOGD("RotationValidate failed");
+            return false;
+        }
+
+        if (!BlendValidate(layer)) {
+            DISPLAY_LOGD("BlendValidate failed");
+            return false;
+        }
+
+        if (!DimensionValidate(layer, dimesionNeedSplit)) {
+            if (dimesionNeedSplit) {
+                if (!DimensionValidate(layer, dimesionNeedSplit)) {
+                    DISPLAY_LOGD("DimensionValidate failed");
+                    return false;
+                }
+            } else {
                 return false;
             }
-        } else
-            return false;
-    }
+        }
 
-    bool needSplit = dimesionNeedSplit;
-    bool needScaler = false;
+        needSplit = dimesionNeedSplit;
 
-    /* Qualcomm SM8850 dual-LM display (e.g. 3392x2400 -> hdisp=1696 per LM):
-     * any layer crossing the LM midpoint or wider than half display width must
-     * be split across two DRM planes (left LM + right LM). */
-    if (mDisplayWidth > 2048) {
-        const IRect &dr = layer->GetLayerDisplayRect();
-        int32_t halfW = static_cast<int32_t>(mDisplayWidth / 2);
-        if (dr.w > halfW || (dr.x < halfW && (dr.x + dr.w) > halfW)) {
+        /* Qualcomm SM8850 dual-LM display (e.g. 3392x2400 -> hdisp=1696 per LM):
+         * any layer crossing the LM midpoint or wider than half display width must
+         * be split across two DRM planes (left LM + right LM). */
+        if (mDisplayWidth > 2048) {
+            const IRect &dr = layer->GetLayerDisplayRect();
+            int32_t halfW = static_cast<int32_t>(mDisplayWidth / 2);
+            if (dr.w > halfW || (dr.x < halfW && (dr.x + dr.w) > halfW)) {
+                needSplit = true;
+            }
+        }
+
+        if (!ScalerValidate(layer, needSplit, needScaler)) {
+            if (dimesionNeedSplit || !needSplit) {
+                DISPLAY_LOGD("ScalerValidate failed");
+                return false;
+            }
+            if (!ScalerValidate(layer, needSplit, needScaler)) {
+                DISPLAY_LOGD("ScalerValidate failed");
+                return false;
+            }
             needSplit = true;
         }
-    }
-
-    if (!ScalerValidate(layer, needSplit, needScaler)) {
-        if (dimesionNeedSplit || !needSplit) {
-            DISPLAY_LOGD("ScalerValidate failed");
-            return false;
-        }
-        if (!ScalerValidate(layer, needSplit, needScaler)) {
-            DISPLAY_LOGD("ScalerValidate failed");
-            return false;
-        }
-        needSplit = true;
     }
 
     for (auto drmPlane: mPlanes) {
         if(!drmPlane->IsIdle()) {
             continue;
         }
-        if (!drmPlane->FormatValidate(layer->GetCurrentBuffer()->GetFormat())) {
+        if (!drmPlane->FormatValidate(layerFormat)) {
             DISPLAY_LOGD("FormatValidate failed for this plane%{public}d", drmPlane->GetId());
             continue;
         }
@@ -497,8 +512,8 @@ int32_t HdiDrmComposition::SetLayers(std::vector<HdiLayer*>& layers, HdiLayer& c
             }
 
             if (!clientComposedLayerIds.empty() && *clientComposedLayerIds.begin() == layerIdx) {
+                clientLayer.SetLayerZorder(currentLayer->GetZorder());
                 if (ValidateLayerForDevice(&clientLayer)) {
-                    clientLayer.SetLayerZorder(currentLayer->GetZorder());
                     DISPLAY_LOGD("Layer zorder %{public}u pushed as framebuffer target", currentLayer->GetZorder());
                 } else {
                     if (deviceComposedLayerIds.empty()) {
@@ -762,10 +777,12 @@ int32_t HdiDrmComposition::ApplyPlane(HdiDrmLayer &layer,
     const IRect& sourceRect = layer.GetLayerCrop();
     const IRect& displayRect = layer.GetLayerDisplayRect();
 
-    // Get fb id once for both halves
-    DrmGemBuffer *gemBuffer = layer.GetGemBuffer(mDrmDevice->GetDrmFd());
+    // Get fb id once for both halves, and retain shared_ptr across commits so
+    // DestroyLayer / cache eviction never calls drmModeRmFB on a scanning-out FB.
+    std::shared_ptr<DrmGemBuffer> gemBuffer = layer.GetGemBuffer(mDrmDevice->GetDrmFd());
     DISPLAY_CHK_RETURN((gemBuffer == nullptr), DISPLAY_FAILURE, DISPLAY_LOGE("current gemBuffer is nullptr"));
     DISPLAY_CHK_RETURN((!gemBuffer->IsValid()), DISPLAY_FAILURE, DISPLAY_LOGE("the DrmGemBuffer is invalid"));
+    mCurrentFrameFbs.push_back(gemBuffer);
     uint32_t fbId = gemBuffer->GetFbId();
 
     auto applyHalf = [&](DrmPlane &plane,
@@ -951,6 +968,9 @@ int32_t HdiDrmComposition::DisableDisplay()
     }
     mActiveModeBlock.reset();
     mComposerLayerPlaneMap.clear();
+    mCurrentFrameFbs.clear();
+    mPrevFrameFbs.clear();
+    mPrevFrameFbs2.clear();
     return (ret == 0) ? DISPLAY_SUCCESS : DISPLAY_FAILURE;
 }
 
@@ -1097,6 +1117,7 @@ int32_t HdiDrmComposition::Apply(bool modeSet)
         mConnector->GetId(), mConnector->GetEncoderId());
 
     /*  Bind the plane not used by other crtcs to the crtc. */
+    mCurrentFrameFbs.clear();
     FindPlaneAndApply(atomicReqPtr.Get());
     /* Remove useless planes from the drm */
     RemoveUnusePlane(atomicReqPtr.Get());
@@ -1170,6 +1191,10 @@ int32_t HdiDrmComposition::Apply(bool modeSet)
         DISPLAY_LOGE("drmModeAtomicCommit failed %{public}d errno %{public}d", ret, errno);
         return DISPLAY_FAILURE;
     }
+    // Keep previous 2 commits' FBs alive until SDE finishes scanning them out so
+    // DestroyLayer / cache eviction never invokes drmModeRmFB on a live plane FB.
+    mPrevFrameFbs2 = std::move(mPrevFrameFbs);
+    mPrevFrameFbs = std::move(mCurrentFrameFbs);
     if (mPrevOutFence >= 0) {
         close(mPrevOutFence);
         mPrevOutFence = -1;

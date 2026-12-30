@@ -84,6 +84,9 @@ private:
     uint32_t mStaleCrtcId = 0;
     bool mDisplayOff = false;
     std::unique_ptr<DrmModeBlock> mActiveModeBlock;
+    std::vector<std::shared_ptr<DrmGemBuffer>> mCurrentFrameFbs;
+    std::vector<std::shared_ptr<DrmGemBuffer>> mPrevFrameFbs;
+    std::vector<std::shared_ptr<DrmGemBuffer>> mPrevFrameFbs2;
     static const int MAX_RESTART_COUNT = 8;
 private:
     bool DimensionValidate(HdiLayer* layer, bool& needSplit);

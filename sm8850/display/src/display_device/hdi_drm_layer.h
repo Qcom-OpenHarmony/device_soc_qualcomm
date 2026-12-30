@@ -16,6 +16,7 @@
 #ifndef HDI_DRM_LAYER_H
 #define HDI_DRM_LAYER_H
 #include <deque>
+#include <memory>
 #include <sys/stat.h>
 #include <xf86drm.h>
 #include <xf86drmMode.h>
@@ -51,7 +52,7 @@ public:
     explicit HdiDrmLayer(LayerType type) : HdiLayer(type) {}
     ~HdiDrmLayer() override {}
     // Return value optimization
-    DrmGemBuffer *GetGemBuffer(int drmFd);
+    std::shared_ptr<DrmGemBuffer> GetGemBuffer(int drmFd);
 
 private:
     struct GemCacheEntry {
@@ -61,12 +62,12 @@ private:
         int32_t height = 0;
         int32_t stride = 0;
         int32_t format = 0;
-        std::unique_ptr<DrmGemBuffer> buffer;
+        std::shared_ptr<DrmGemBuffer> buffer;
     };
     static constexpr size_t MAX_GEM_CACHE_SIZE = 6;
     std::deque<GemCacheEntry> mGemCache;
-    std::unique_ptr<DrmGemBuffer> mCurrentBuffer;
-    std::unique_ptr<DrmGemBuffer> mLastBuffer;
+    std::shared_ptr<DrmGemBuffer> mCurrentBuffer;
+    std::shared_ptr<DrmGemBuffer> mLastBuffer;
 };
 } // namespace OHOS
 } // namespace HDI

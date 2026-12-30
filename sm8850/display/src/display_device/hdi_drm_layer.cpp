@@ -79,7 +79,7 @@ bool DrmGemBuffer::IsValid()
     return (mGemHandle != INVALID_DRM_ID) && (mFdId != INVALID_DRM_ID);
 }
 
-DrmGemBuffer *HdiDrmLayer::GetGemBuffer(int drmFd)
+std::shared_ptr<DrmGemBuffer> HdiDrmLayer::GetGemBuffer(int drmFd)
 {
     DISPLAY_LOGD();
     HdiLayerBuffer *cur = GetCurrentBuffer();
@@ -98,10 +98,10 @@ DrmGemBuffer *HdiDrmLayer::GetGemBuffer(int drmFd)
                     mGemCache.erase(it);
                     mGemCache.push_front(std::move(hit));
                 }
-                return mGemCache.front().buffer.get();
+                return mGemCache.front().buffer;
             }
         }
-        auto ptr = std::make_unique<DrmGemBuffer>(drmFd, *cur);
+        auto ptr = std::make_shared<DrmGemBuffer>(drmFd, *cur);
         if (!ptr->IsValid()) {
             return nullptr;
         }
@@ -117,13 +117,13 @@ DrmGemBuffer *HdiDrmLayer::GetGemBuffer(int drmFd)
         if (mGemCache.size() > MAX_GEM_CACHE_SIZE) {
             mGemCache.pop_back();
         }
-        return mGemCache.front().buffer.get();
+        return mGemCache.front().buffer;
     }
 
-    std::unique_ptr<DrmGemBuffer> ptr = std::make_unique<DrmGemBuffer>(drmFd, *cur);
+    std::shared_ptr<DrmGemBuffer> ptr = std::make_shared<DrmGemBuffer>(drmFd, *cur);
     mLastBuffer = std::move(mCurrentBuffer);
     mCurrentBuffer = std::move(ptr);
-    return mCurrentBuffer.get();
+    return mCurrentBuffer;
 }
 } // namespace OHOS
 } // namespace HDI
