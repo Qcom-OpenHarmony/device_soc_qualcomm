@@ -16,12 +16,108 @@
 #include "hdi_drm_layer.h"
 #include <cinttypes>
 #include <cerrno>
+#include <condition_variable>
+#include <mutex>
+#include <thread>
+#include <vector>
 #include "display_log.h"
 #include "drm_device.h"
 
 namespace OHOS {
 namespace HDI {
 namespace DISPLAY {
+namespace {
+class AsyncGemReaper {
+public:
+    static AsyncGemReaper &Instance()
+    {
+        static AsyncGemReaper *inst = new AsyncGemReaper();
+        return *inst;
+    }
+
+    void Enqueue(std::shared_ptr<DrmGemBuffer> buf)
+    {
+        if (buf == nullptr) {
+            return;
+        }
+        {
+            std::lock_guard<std::mutex> lock(mMutex);
+            mQueue.push_back(std::move(buf));
+        }
+        mCv.notify_one();
+    }
+
+    void EnqueueBatch(std::vector<std::shared_ptr<DrmGemBuffer>> &&bufs)
+    {
+        if (bufs.empty()) {
+            return;
+        }
+        {
+            std::lock_guard<std::mutex> lock(mMutex);
+            for (auto &b : bufs) {
+                if (b != nullptr) {
+                    mQueue.push_back(std::move(b));
+                }
+            }
+            bufs.clear();
+        }
+        mCv.notify_one();
+    }
+
+private:
+    AsyncGemReaper()
+    {
+        std::thread([this]() { WorkerLoop(); }).detach();
+    }
+
+    void WorkerLoop()
+    {
+        std::vector<std::shared_ptr<DrmGemBuffer>> batch;
+        while (true) {
+            {
+                std::unique_lock<std::mutex> lock(mMutex);
+                mCv.wait(lock, [this]() { return !mQueue.empty(); });
+                batch.swap(mQueue);
+            }
+            // Destroy DrmGemBuffers (drmModeRmFB + DRM_IOCTL_GEM_CLOSE) off the commit thread.
+            batch.clear();
+        }
+    }
+
+    std::mutex mMutex;
+    std::condition_variable mCv;
+    std::vector<std::shared_ptr<DrmGemBuffer>> mQueue;
+};
+} // namespace
+
+void HdiDrmLayer::DeferGemBufferFree(std::shared_ptr<DrmGemBuffer> buf)
+{
+    AsyncGemReaper::Instance().Enqueue(std::move(buf));
+}
+
+void HdiDrmLayer::DeferGemBuffersFree(std::vector<std::shared_ptr<DrmGemBuffer>> &&bufs)
+{
+    AsyncGemReaper::Instance().EnqueueBatch(std::move(bufs));
+}
+
+HdiDrmLayer::~HdiDrmLayer()
+{
+    std::vector<std::shared_ptr<DrmGemBuffer>> toFree;
+    toFree.reserve(mGemCache.size() + 2);
+    for (auto &entry : mGemCache) {
+        if (entry.buffer != nullptr) {
+            toFree.push_back(std::move(entry.buffer));
+        }
+    }
+    mGemCache.clear();
+    if (mCurrentBuffer != nullptr) {
+        toFree.push_back(std::move(mCurrentBuffer));
+    }
+    if (mLastBuffer != nullptr) {
+        toFree.push_back(std::move(mLastBuffer));
+    }
+    DeferGemBuffersFree(std::move(toFree));
+}
 DrmGemBuffer::DrmGemBuffer(int drmFd, HdiLayerBuffer &hdl) : mDrmFd(drmFd)
 {
     DISPLAY_LOGD();
@@ -115,12 +211,14 @@ std::shared_ptr<DrmGemBuffer> HdiDrmLayer::GetGemBuffer(int drmFd)
         entry.buffer = std::move(ptr);
         mGemCache.push_front(std::move(entry));
         if (mGemCache.size() > MAX_GEM_CACHE_SIZE) {
+            DeferGemBufferFree(std::move(mGemCache.back().buffer));
             mGemCache.pop_back();
         }
         return mGemCache.front().buffer;
     }
 
     std::shared_ptr<DrmGemBuffer> ptr = std::make_shared<DrmGemBuffer>(drmFd, *cur);
+    DeferGemBufferFree(std::move(mLastBuffer));
     mLastBuffer = std::move(mCurrentBuffer);
     mCurrentBuffer = std::move(ptr);
     return mCurrentBuffer;

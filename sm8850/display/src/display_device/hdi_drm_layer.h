@@ -17,6 +17,7 @@
 #define HDI_DRM_LAYER_H
 #include <deque>
 #include <memory>
+#include <vector>
 #include <sys/stat.h>
 #include <xf86drm.h>
 #include <xf86drmMode.h>
@@ -50,9 +51,11 @@ private:
 class HdiDrmLayer : public HdiLayer {
 public:
     explicit HdiDrmLayer(LayerType type) : HdiLayer(type) {}
-    ~HdiDrmLayer() override {}
+    ~HdiDrmLayer() override;
     // Return value optimization
     std::shared_ptr<DrmGemBuffer> GetGemBuffer(int drmFd);
+    static void DeferGemBufferFree(std::shared_ptr<DrmGemBuffer> buf);
+    static void DeferGemBuffersFree(std::vector<std::shared_ptr<DrmGemBuffer>> &&bufs);
 
 private:
     struct GemCacheEntry {

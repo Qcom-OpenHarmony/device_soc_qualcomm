@@ -968,9 +968,9 @@ int32_t HdiDrmComposition::DisableDisplay()
     }
     mActiveModeBlock.reset();
     mComposerLayerPlaneMap.clear();
-    mCurrentFrameFbs.clear();
-    mPrevFrameFbs.clear();
-    mPrevFrameFbs2.clear();
+    HdiDrmLayer::DeferGemBuffersFree(std::move(mCurrentFrameFbs));
+    HdiDrmLayer::DeferGemBuffersFree(std::move(mPrevFrameFbs));
+    HdiDrmLayer::DeferGemBuffersFree(std::move(mPrevFrameFbs2));
     return (ret == 0) ? DISPLAY_SUCCESS : DISPLAY_FAILURE;
 }
 
@@ -1191,8 +1191,9 @@ int32_t HdiDrmComposition::Apply(bool modeSet)
         DISPLAY_LOGE("drmModeAtomicCommit failed %{public}d errno %{public}d", ret, errno);
         return DISPLAY_FAILURE;
     }
-    // Keep previous 2 commits' FBs alive until SDE finishes scanning them out so
-    // DestroyLayer / cache eviction never invokes drmModeRmFB on a live plane FB.
+    // Keep previous 2 commits' FBs alive until SDE finishes scanning them out, then
+    // hand expired FBs to AsyncGemReaper so drmModeRmFB/GEM_CLOSE never stall Apply().
+    HdiDrmLayer::DeferGemBuffersFree(std::move(mPrevFrameFbs2));
     mPrevFrameFbs2 = std::move(mPrevFrameFbs);
     mPrevFrameFbs = std::move(mCurrentFrameFbs);
     if (mPrevOutFence >= 0) {
