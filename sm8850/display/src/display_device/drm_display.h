@@ -67,7 +67,7 @@ private:
     std::unique_ptr<DrmVsyncWorker> mVsyncWorker;
     DispPowerStatus mPowerStatus = POWER_STATUS_ON;
     bool mVsyncEnabled = false;
-    uint32_t mSavedBacklight = 192;
+    uint32_t mSavedBacklight = 32768;
 };
 } // namespace OHOS
 } // namespace HDI

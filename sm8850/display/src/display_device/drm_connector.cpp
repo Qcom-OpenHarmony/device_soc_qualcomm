@@ -213,7 +213,23 @@ int32_t DrmConnector::SetBrightness(uint32_t level)
             return DISPLAY_SUCCESS;
         }
     }
-    uint32_t hwLevel = (level <= 255) ? (level * maxBr / 255) : (level > maxBr ? maxBr : level);
+    // OHOS DisplayPowerBrightness (highPrecisionMin=257, highPrecisionMax=65535) sends
+    // 16-bit backlight levels [0, 65535]. Scale linearly across the full [0, maxBr] panel
+    // range (e.g. 0..4095 on Pad 3 Pro KTZ8869) with no discontinuity at 255 during fade-out.
+    constexpr uint32_t kMaxHighPrecisionBacklight = 65535;
+    uint32_t hwLevel = 0;
+    if (level > 0) {
+        if (level >= kMaxHighPrecisionBacklight) {
+            hwLevel = maxBr;
+        } else {
+            hwLevel = static_cast<uint32_t>(
+                (static_cast<uint64_t>(level) * maxBr + (kMaxHighPrecisionBacklight / 2)) /
+                kMaxHighPrecisionBacklight);
+            if (hwLevel == 0) {
+                hwLevel = 1;
+            }
+        }
+    }
     int bytes = sprintf_s(buffer, sizeof(buffer), "%u\n", hwLevel);
     if (bytes > 0) {
         (void)write(brFd, buffer, bytes);

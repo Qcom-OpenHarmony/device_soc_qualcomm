@@ -163,7 +163,7 @@ int32_t DrmDisplay::SetDisplayPowerStatus(DispPowerStatus status)
             }
         }
         if (mConnector->GetType() == DISP_INTF_MIPI) {
-            uint32_t restore = (mSavedBacklight > 0) ? mSavedBacklight : 128;
+            uint32_t restore = (mSavedBacklight > 0) ? mSavedBacklight : 32768;
             mConnector->SetBrightness(restore);
         }
         if (mVsyncWorker != nullptr && mVsyncEnabled) {
