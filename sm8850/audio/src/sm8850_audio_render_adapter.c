@@ -115,7 +115,10 @@ struct Sm8850AudioState {
     uint32_t mmapSampleRate;
     uint32_t mmapChannels;
     enum AudioFormat mmapFormat;
+    uint32_t mmapPosSeq;
     uint64_t mmapFrames;
+    int64_t mmapTickSec;
+    int64_t mmapTickNsec;
     bool mmapRunning;
     bool mmapThreadValid;
     pthread_t mmapThread;
@@ -161,10 +164,45 @@ static struct Sm8850AudioState g_st = {
     .mmapSampleRate = 48000,
     .mmapChannels = 2,
     .mmapFormat = AUDIO_FORMAT_TYPE_PCM_16_BIT,
+    .mmapPosSeq = 0,
     .mmapFrames = 0,
+    .mmapTickSec = 0,
+    .mmapTickNsec = 0,
     .mmapRunning = false,
     .mmapThreadValid = false,
 };
+
+static inline void PublishMmapPos(uint64_t frames, const struct timespec *ts)
+{
+    uint32_t seq = __atomic_load_n(&g_st.mmapPosSeq, __ATOMIC_RELAXED);
+    __atomic_store_n(&g_st.mmapPosSeq, seq + 1u, __ATOMIC_RELEASE);
+    __atomic_thread_fence(__ATOMIC_RELEASE);
+    __atomic_store_n(&g_st.mmapFrames, frames, __ATOMIC_RELAXED);
+    __atomic_store_n(&g_st.mmapTickSec, ts ? (int64_t)ts->tv_sec : 0, __ATOMIC_RELAXED);
+    __atomic_store_n(&g_st.mmapTickNsec, ts ? (int64_t)ts->tv_nsec : 0, __ATOMIC_RELAXED);
+    __atomic_store_n(&g_st.mmapPosSeq, seq + 2u, __ATOMIC_RELEASE);
+}
+
+static inline void ReadMmapPos(uint64_t *frames, int64_t *tvSec, int64_t *tvNSec)
+{
+    for (;;) {
+        uint32_t s1 = __atomic_load_n(&g_st.mmapPosSeq, __ATOMIC_ACQUIRE);
+        if (s1 & 1u) {
+            continue;
+        }
+        uint64_t f = __atomic_load_n(&g_st.mmapFrames, __ATOMIC_RELAXED);
+        int64_t sec = __atomic_load_n(&g_st.mmapTickSec, __ATOMIC_RELAXED);
+        int64_t nsec = __atomic_load_n(&g_st.mmapTickNsec, __ATOMIC_RELAXED);
+        __atomic_thread_fence(__ATOMIC_ACQUIRE);
+        uint32_t s2 = __atomic_load_n(&g_st.mmapPosSeq, __ATOMIC_ACQUIRE);
+        if (s1 == s2) {
+            *frames = f;
+            *tvSec = sec;
+            *tvNSec = nsec;
+            return;
+        }
+    }
+}
 
 static void BiquadInitHpf(struct BiquadState *bq, float fs, float fc, float q)
 {
@@ -754,7 +792,9 @@ static void *MmapPumpThread(void *arg)
 
         size_t b1 = firstPart * fb;
         size_t b2 = secondPart * fb;
-        __atomic_store_n(&g_st.mmapFrames, curFrames + tf, __ATOMIC_RELEASE);
+        struct timespec tickNow;
+        clock_gettime(CLOCK_MONOTONIC, &tickNow);
+        PublishMmapPos(curFrames + tf, &tickNow);
         if (b1 + b2 <= sizeof(localBuf)) {
             memcpy(localBuf, g_st.mmapVirt + frameIdx * fb, b1);
             if (b2 > 0) {
@@ -827,7 +867,7 @@ static void ReleaseMmapBufferLocked(void)
     }
     g_st.mmapTotalFrames = 0;
     g_st.mmapTransferFrames = 0;
-    g_st.mmapFrames = 0;
+    PublishMmapPos(0, NULL);
     g_st.mmapHandle = NULL;
 }
 
@@ -898,7 +938,13 @@ int32_t AudioInterfaceLibModeRender(
     }
 
     if (cmdId == AUDIO_DRV_PCM_IOCTL_MMAP_POSITION) {
-        handleData->frameRenderMode.frames = __atomic_load_n(&g_st.mmapFrames, __ATOMIC_ACQUIRE);
+        uint64_t frames = 0;
+        int64_t tvSec = 0;
+        int64_t tvNSec = 0;
+        ReadMmapPos(&frames, &tvSec, &tvNSec);
+        handleData->frameRenderMode.frames = frames;
+        handleData->frameRenderMode.time.tvSec = tvSec;
+        handleData->frameRenderMode.time.tvNSec = tvNSec;
         return HDF_SUCCESS;
     }
 
@@ -911,7 +957,7 @@ int32_t AudioInterfaceLibModeRender(
         case AUDIO_DRV_PCM_IOCTRL_RENDER_OPEN:
             if (handleData->frameRenderMode.attrs.type == AUDIO_MMAP_NOIRQ) {
                 g_st.mmapHandle = handle;
-                g_st.mmapFrames = 0;
+                PublishMmapPos(0, NULL);
                 AUDIO_FUNC_LOGI("SM8850 RENDER_OPEN (FAST/MMAP handle=%{public}p)", handle);
             } else {
                 g_st.normalOpenCount++;
@@ -991,7 +1037,7 @@ int32_t AudioInterfaceLibModeRender(
             g_st.mmapSampleRate = sr;
             g_st.mmapChannels = ch;
             g_st.mmapFormat = fmt;
-            g_st.mmapFrames = 0;
+            PublishMmapPos(0, NULL);
 
             handleData->frameRenderMode.mmapBufDesc.memoryAddress = NULL;
             handleData->frameRenderMode.mmapBufDesc.memoryFd = dupFd;
@@ -1005,9 +1051,16 @@ int32_t AudioInterfaceLibModeRender(
             break;
         }
 
-        case AUDIO_DRV_PCM_IOCTL_MMAP_POSITION:
-            handleData->frameRenderMode.frames = g_st.mmapFrames;
+        case AUDIO_DRV_PCM_IOCTL_MMAP_POSITION: {
+            uint64_t frames = 0;
+            int64_t tvSec = 0;
+            int64_t tvNSec = 0;
+            ReadMmapPos(&frames, &tvSec, &tvNSec);
+            handleData->frameRenderMode.frames = frames;
+            handleData->frameRenderMode.time.tvSec = tvSec;
+            handleData->frameRenderMode.time.tvNSec = tvNSec;
             break;
+        }
 
         case AUDIO_DRV_PCM_IOCTRL_START:
             g_st.paused = false;
@@ -1016,6 +1069,9 @@ int32_t AudioInterfaceLibModeRender(
                 break;
             }
             if (isMmap && g_st.mmapVirt != NULL && !g_st.mmapThreadValid) {
+                struct timespec startTs;
+                clock_gettime(CLOCK_MONOTONIC, &startTs);
+                PublishMmapPos(g_st.mmapFrames, &startTs);
                 g_st.mmapRunning = true;
                 if (pthread_create(&g_st.mmapThread, NULL, MmapPumpThread, NULL) == 0) {
                     g_st.mmapThreadValid = true;
