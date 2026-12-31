@@ -108,17 +108,23 @@ void HdiSession::Init()
 
 void HdiSession::HandleHotplug(int minor)
 {
-    std::lock_guard<std::mutex> lock(mMutex);//fixme: if needs mutex?
-    for (auto drmDevice : mHdiDevices) {
-        if (drmDevice->GetMinor() == minor) {
-            for (auto displayMap: drmDevice->GetDisplays()) {
-                auto display = displayMap.second;
-                auto isSuccess = drmDevice->HandleHotplug(display);
-                if (isSuccess == true) {
-                    DoHotPlugCallback(display->GetId(), display->IsConnected());
+    std::vector<std::pair<uint32_t, bool>> events;
+    {
+        std::lock_guard<std::mutex> lock(mMutex);
+        for (auto drmDevice : mHdiDevices) {
+            if (drmDevice->GetMinor() == minor) {
+                for (auto displayMap : drmDevice->GetDisplays()) {
+                    auto display = displayMap.second;
+                    auto isSuccess = drmDevice->HandleHotplug(display);
+                    if (isSuccess == true) {
+                        events.emplace_back(display->GetId(), display->IsConnected());
+                    }
                 }
             }
         }
+    }
+    for (const auto &ev : events) {
+        DoHotPlugCallback(ev.first, ev.second);
     }
 }
 

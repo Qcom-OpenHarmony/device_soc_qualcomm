@@ -323,7 +323,8 @@ bool HdiDrmComposition::ValidateLayerForDevice(HdiLayer* layer)
         return false;
     }
 
-    const bool isPendingClientTarget = (layer == mClientLayer && layer->GetCurrentBuffer() == nullptr);
+    const bool isClientLayer = (layer == mClientLayer);
+    const bool isPendingClientTarget = (isClientLayer && layer->GetCurrentBuffer() == nullptr);
     if (!isPendingClientTarget && !layer->GetCurrentBuffer()) {
         DISPLAY_LOGD("layer buffer is null");
         return false;
@@ -411,11 +412,22 @@ bool HdiDrmComposition::ValidateLayerForDevice(HdiLayer* layer)
             continue;
         }
 
-        if (needScaler) {
-            if (!drmPlane->getScalerMask()) {
-                DISPLAY_LOGD("no scaler for this plane%{public}d", drmPlane->GetId());
-                continue;
+        if (needScaler && !drmPlane->getScalerMask()) {
+            DISPLAY_LOGD("no scaler for this plane%{public}d", drmPlane->GetId());
+            continue;
+        }
+
+        if (!isClientLayer) {
+            auto *drmLayer = static_cast<HdiDrmLayer *>(layer);
+            auto gemBuf = drmLayer->GetGemBuffer(mDrmDevice->GetDrmFd());
+            if (gemBuf == nullptr || !gemBuf->IsValid()) {
+                DISPLAY_LOGW("ValidateLayerForDevice: layer %{public}d GEM import failed, fallback to CLIENT",
+                    layer->GetId());
+                return false;
             }
+        }
+
+        if (needScaler) {
             uint32_t scalerMask = drmPlane->getScalerMask();
             if (needSplit) {
                 scalerMask |= drmPlane->GetSplitPlane()->getScalerMask();
@@ -930,8 +942,8 @@ int32_t HdiDrmComposition::FindPlaneAndApply(drmModeAtomicReqPtr pset)
             mDrmDevice->GetMinor(), drmPlane->GetZorder(), layer->GetZorder(), drmPlane->GetId(), layer->GetId());
         ret = ApplyPlane(*layer, *hlayer, *drmPlane, pset);
         if (ret != DISPLAY_SUCCESS) {
-            DISPLAY_LOGE("apply plane failed");
-            break;
+            DISPLAY_LOGE("apply plane failed for layer %{public}d ret=%{public}d", layer->GetId(), ret);
+            return ret;
         }
     }
     return DISPLAY_SUCCESS;
@@ -1118,7 +1130,9 @@ int32_t HdiDrmComposition::Apply(bool modeSet)
 
     /*  Bind the plane not used by other crtcs to the crtc. */
     mCurrentFrameFbs.clear();
-    FindPlaneAndApply(atomicReqPtr.Get());
+    ret = FindPlaneAndApply(atomicReqPtr.Get());
+    DISPLAY_CHK_RETURN((ret != DISPLAY_SUCCESS), ret,
+        DISPLAY_LOGE("FindPlaneAndApply failed ret=%{public}d, aborting commit", ret));
     /* Remove useless planes from the drm */
     RemoveUnusePlane(atomicReqPtr.Get());
 

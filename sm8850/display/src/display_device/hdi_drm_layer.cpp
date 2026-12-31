@@ -218,6 +218,9 @@ std::shared_ptr<DrmGemBuffer> HdiDrmLayer::GetGemBuffer(int drmFd)
     }
 
     std::shared_ptr<DrmGemBuffer> ptr = std::make_shared<DrmGemBuffer>(drmFd, *cur);
+    if (!ptr->IsValid()) {
+        return nullptr;
+    }
     DeferGemBufferFree(std::move(mLastBuffer));
     mLastBuffer = std::move(mCurrentBuffer);
     mCurrentBuffer = std::move(ptr);
